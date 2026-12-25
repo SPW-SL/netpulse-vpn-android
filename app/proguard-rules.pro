@@ -1,0 +1,3 @@
+-keep class go.** { *; }
+-keep class libv2ray.** { *; }
+-keep class com.netpulse.vpn.core.model.** { *; }

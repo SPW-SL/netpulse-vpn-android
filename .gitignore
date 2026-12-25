@@ -1,0 +1,16 @@
+# Gradle & Android Studio
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Downloaded Native Core AAR (fetched automatically by Gradle fetchLibv2ray task)
+app/libs/*.aar
+
+# Keystores
+*.jks
+*.keystore
+dist/

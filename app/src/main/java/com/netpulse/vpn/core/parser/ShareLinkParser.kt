@@ -252,7 +252,10 @@ object ShareLinkParser {
         params += "security=$sec"
         if (p.sni.isNotBlank()) params += "sni=${urlEncode(p.sni)}"
         if (p.hostHeader.isNotBlank()) params += "host=${urlEncode(p.hostHeader)}"
-        if ((p.transport == TransportProtocol.WebSocket || p.transport == TransportProtocol.HTTPUpgrade) && p.path.isNotBlank()) {
+        if ((p.transport == TransportProtocol.WebSocket ||
+                p.transport == TransportProtocol.HTTPUpgrade ||
+                p.transport == TransportProtocol.XHTTP) && p.path.isNotBlank()
+        ) {
             params += "path=${urlEncode(p.path)}"
         }
         if (p.transport == TransportProtocol.gRPC && p.serviceName.isNotBlank()) {
@@ -313,7 +316,8 @@ object ShareLinkParser {
     private fun parseTransport(net: String): TransportProtocol = when (net.lowercase()) {
         "ws", "websocket" -> TransportProtocol.WebSocket
         "grpc" -> TransportProtocol.gRPC
-        "httpupgrade", "xhttp" -> TransportProtocol.HTTPUpgrade
+        "httpupgrade" -> TransportProtocol.HTTPUpgrade
+        "xhttp", "splithttp" -> TransportProtocol.XHTTP
         else -> TransportProtocol.TCP
     }
 
@@ -321,6 +325,7 @@ object ShareLinkParser {
         TransportProtocol.WebSocket -> "ws"
         TransportProtocol.gRPC -> "grpc"
         TransportProtocol.HTTPUpgrade -> "httpupgrade"
+        TransportProtocol.XHTTP -> "xhttp"
         TransportProtocol.TCP -> "tcp"
     }
 
@@ -329,11 +334,12 @@ object ShareLinkParser {
 
     private fun splitFragment(raw: String): Pair<String, String> {
         val idx = raw.indexOf('#')
-        return if (idx < 0) {
-            raw to ""
-        } else {
-            raw.substring(0, idx) to urlDecode(raw.substring(idx + 1))
-        }
+        val rawUriPart = if (idx < 0) raw else raw.substring(0, idx)
+        val remarkPart = if (idx < 0) "" else urlDecode(raw.substring(idx + 1))
+        val safeUriPart = rawUriPart.trim()
+            .replace(" ", "%20")
+            .replace("|", "%7C")
+        return safeUriPart to remarkPart
     }
 
     private fun parseQuery(rawQuery: String?): Map<String, String> {

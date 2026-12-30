@@ -23,44 +23,39 @@ object XrayConfigBuilder {
         root.put("stats", JSONObject())
         root.put(
             "policy",
-            JSONObject().put(
-                "system",
-                JSONObject()
-                    .put("statsOutboundUplink", true)
-                    .put("statsOutboundDownlink", true)
-            )
+            JSONObject()
+                .put(
+                    "levels",
+                    JSONObject().put(
+                        "8",
+                        JSONObject()
+                            .put("handshake", 4)
+                            .put("connIdle", 300)
+                            .put("uplinkOnly", 1)
+                            .put("downlinkOnly", 1)
+                    )
+                )
+                .put(
+                    "system",
+                    JSONObject()
+                        .put("statsOutboundUplink", true)
+                        .put("statsOutboundDownlink", true)
+                )
         )
 
-        root.put(
-            "dns",
-            JSONObject().put(
-                "servers",
-                JSONArray()
-                    .put(settings.primaryDns.trim().ifBlank { "1.1.1.1" })
-                    .put(settings.secondaryDns.trim().ifBlank { "8.8.8.8" })
-            )
-        )
+        val dns1 = settings.primaryDns.trim().ifBlank { "1.1.1.1" }
+        val dns2 = settings.secondaryDns.trim().ifBlank { "8.8.8.8" }
+        val dnsServers = JSONArray()
+        // Query DNS over TCP through the encrypted tunnel first so zero-rated SNI / Cloudflare WS servers work even when UDP is blocked
+        if (!dns1.contains("://")) {
+            dnsServers.put("tcp://$dns1")
+        }
+        dnsServers.put(dns1)
+        dnsServers.put(dns2)
+        root.put("dns", JSONObject().put("servers", dnsServers))
 
         val inbounds = JSONArray()
         if (includeTunInbound) {
-            inbounds.put(
-                JSONObject()
-                    .put("tag", "tun")
-                    .put("protocol", "tun")
-                    .put(
-                        "settings",
-                        JSONObject()
-                            .put("name", "xray0")
-                            .put("MTU", vpnMtu)
-                    )
-                    .put(
-                        "sniffing",
-                        JSONObject()
-                            .put("enabled", true)
-                            .put("destOverride", JSONArray().put("http").put("tls"))
-                    )
-            )
-
             val listenHost = if (settings.allowLanHotspotSharing) "0.0.0.0" else "127.0.0.1"
             inbounds.put(
                 JSONObject()
@@ -73,20 +68,58 @@ object XrayConfigBuilder {
                         JSONObject()
                             .put("auth", "noauth")
                             .put("udp", true)
+                            .put("userLevel", 8)
                     )
                     .put(
                         "sniffing",
                         JSONObject()
                             .put("enabled", true)
-                            .put("destOverride", JSONArray().put("http").put("tls"))
+                            .put("destOverride", JSONArray().put("http").put("tls").put("quic"))
+                    )
+            )
+
+            inbounds.put(
+                JSONObject()
+                    .put("tag", "tun")
+                    .put("protocol", "tun")
+                    .put(
+                        "settings",
+                        JSONObject()
+                            .put("name", "xray0")
+                            .put("MTU", vpnMtu)
+                            .put("userLevel", 8)
+                    )
+                    .put(
+                        "sniffing",
+                        JSONObject()
+                            .put("enabled", true)
+                            .put("destOverride", JSONArray().put("http").put("tls").put("quic"))
                     )
             )
         }
         root.put("inbounds", inbounds)
 
+        val directOutbound = JSONObject()
+            .put("tag", "direct")
+            .put("protocol", "freedom")
+            .put(
+                "streamSettings",
+                JSONObject().put(
+                    "sockopt",
+                    JSONObject()
+                        .put("domainStrategy", "UseIP")
+                        .put(
+                            "happyEyeballs",
+                            JSONObject()
+                                .put("tryDelayMs", 250)
+                                .put("interleave", 2)
+                        )
+                )
+            )
+
         val outbounds = JSONArray()
             .put(buildProxyOutbound(profile, globalBug))
-            .put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
+            .put(directOutbound)
             .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
             .put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
         root.put("outbounds", outbounds)
@@ -111,6 +144,9 @@ object XrayConfigBuilder {
         }
     }
 
+    /**
+     * Xray-core v26+ flat outbound settings format (settings.vnext and settings.servers were removed in v26).
+     */
     private fun buildProxyOutbound(profile: VpnProfile, globalBugHost: String?): JSONObject {
         val serverHost = profile.effectiveServerAddress(globalBugHost)
         val sni = profile.effectiveSni(globalBugHost)
@@ -120,81 +156,55 @@ object XrayConfigBuilder {
 
         when (profile.protocol) {
             VpnProtocol.VLESS -> {
-                val userObj = JSONObject()
-                    .put("id", profile.uuid)
+                val flatSettings = JSONObject()
+                    .put("address", serverHost)
+                    .put("port", profile.serverPort)
+                    .put("id", profile.uuid.trim())
                     .put("encryption", "none")
+                    .put("level", 8)
+
                 val validFlow = normalizeVlessFlow(profile.flow, profile.transport, profile.tls)
                 if (validFlow.isNotEmpty()) {
-                    userObj.put("flow", validFlow)
+                    flatSettings.put("flow", validFlow)
                 }
 
                 outbound.put("protocol", "vless")
-                outbound.put(
-                    "settings",
-                    JSONObject().put(
-                        "vnext",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("address", serverHost)
-                                .put("port", profile.serverPort)
-                                .put("users", JSONArray().put(userObj))
-                        )
-                    )
-                )
+                outbound.put("settings", flatSettings)
             }
 
             VpnProtocol.VMess -> {
-                val userObj = JSONObject()
-                    .put("id", profile.uuid)
-                    .put("alterId", profile.alterId)
+                val flatSettings = JSONObject()
+                    .put("address", serverHost)
+                    .put("port", profile.serverPort)
+                    .put("id", profile.uuid.trim())
                     .put("security", normalizeVmessSecurity(profile.method))
+                    .put("level", 8)
 
                 outbound.put("protocol", "vmess")
-                outbound.put(
-                    "settings",
-                    JSONObject().put(
-                        "vnext",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("address", serverHost)
-                                .put("port", profile.serverPort)
-                                .put("users", JSONArray().put(userObj))
-                        )
-                    )
-                )
+                outbound.put("settings", flatSettings)
             }
 
             VpnProtocol.Trojan -> {
+                val flatSettings = JSONObject()
+                    .put("address", serverHost)
+                    .put("port", profile.serverPort)
+                    .put("password", profile.password)
+                    .put("level", 8)
+
                 outbound.put("protocol", "trojan")
-                outbound.put(
-                    "settings",
-                    JSONObject().put(
-                        "servers",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("address", serverHost)
-                                .put("port", profile.serverPort)
-                                .put("password", profile.password)
-                        )
-                    )
-                )
+                outbound.put("settings", flatSettings)
             }
 
             VpnProtocol.Shadowsocks -> {
+                val flatSettings = JSONObject()
+                    .put("address", serverHost)
+                    .put("port", profile.serverPort)
+                    .put("method", profile.method.ifBlank { "aes-256-gcm" })
+                    .put("password", profile.password)
+                    .put("level", 8)
+
                 outbound.put("protocol", "shadowsocks")
-                outbound.put(
-                    "settings",
-                    JSONObject().put(
-                        "servers",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("address", serverHost)
-                                .put("port", profile.serverPort)
-                                .put("method", profile.method.ifBlank { "aes-256-gcm" })
-                                .put("password", profile.password)
-                        )
-                    )
-                )
+                outbound.put("settings", flatSettings)
             }
 
             VpnProtocol.Hysteria2 -> {
@@ -249,6 +259,7 @@ object XrayConfigBuilder {
             TransportProtocol.WebSocket -> "ws"
             TransportProtocol.gRPC -> "grpc"
             TransportProtocol.HTTPUpgrade -> "httpupgrade"
+            TransportProtocol.XHTTP -> "xhttp"
             TransportProtocol.TCP -> "tcp"
         }
 
@@ -290,20 +301,24 @@ object XrayConfigBuilder {
             )
         }
 
-        val headers = JSONObject()
-        if (hostHeader.isNotBlank()) headers.put("Host", hostHeader)
+        val extraHeaders = JSONObject()
         profile.customHeaders.forEach { (k, v) ->
-            if (k.isNotBlank()) headers.put(k, v)
+            if (k.isNotBlank() && !k.equals("Host", ignoreCase = true)) {
+                extraHeaders.put(k, v)
+            }
         }
 
         when (profile.transport) {
             TransportProtocol.WebSocket -> {
-                stream.put(
-                    "wsSettings",
-                    JSONObject()
-                        .put("path", profile.path.ifBlank { "/" })
-                        .put("headers", headers)
-                )
+                val wsObj = JSONObject()
+                    .put("path", profile.path.ifBlank { "/" })
+                if (hostHeader.isNotBlank()) {
+                    wsObj.put("host", hostHeader)
+                }
+                if (extraHeaders.length() > 0) {
+                    wsObj.put("headers", extraHeaders)
+                }
+                stream.put("wsSettings", wsObj)
             }
             TransportProtocol.gRPC -> {
                 stream.put(
@@ -312,12 +327,24 @@ object XrayConfigBuilder {
                 )
             }
             TransportProtocol.HTTPUpgrade -> {
-                stream.put(
-                    "httpupgradeSettings",
-                    JSONObject()
-                        .put("host", hostHeader)
-                        .put("path", profile.path.ifBlank { "/" })
-                )
+                val huObj = JSONObject()
+                    .put("path", profile.path.ifBlank { "/" })
+                if (hostHeader.isNotBlank()) {
+                    huObj.put("host", hostHeader)
+                }
+                if (extraHeaders.length() > 0) {
+                    huObj.put("headers", extraHeaders)
+                }
+                stream.put("httpupgradeSettings", huObj)
+            }
+            TransportProtocol.XHTTP -> {
+                val xhObj = JSONObject()
+                    .put("path", profile.path.ifBlank { "/" })
+                    .put("mode", "auto")
+                if (hostHeader.isNotBlank()) {
+                    xhObj.put("host", hostHeader)
+                }
+                stream.put("xhttpSettings", xhObj)
             }
             TransportProtocol.TCP -> Unit
         }
@@ -370,8 +397,10 @@ object XrayConfigBuilder {
             )
         }
 
+        // Use "AsIs" so sniffed domains are sent directly through the encrypted proxy tunnel
+        // without blocking on local ISP DNS (essential for zero-rated SNI / firewall networks).
         return JSONObject()
-            .put("domainStrategy", "IPIfNonMatch")
+            .put("domainStrategy", "AsIs")
             .put("rules", rules)
     }
 }

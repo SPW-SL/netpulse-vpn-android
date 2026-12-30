@@ -65,12 +65,16 @@ data class VpnProfile(
     val password: String = "",
     @SerializedName("Method")
     val method: String = "aes-256-gcm",
+    @SerializedName("VlessEncryption")
+    val vlessEncryption: String = "none",
     @SerializedName("AlterId")
     val alterId: Int = 0,
     @SerializedName("Flow")
     val flow: String = "",
     @SerializedName("Transport")
     val transport: TransportProtocol = TransportProtocol.TCP,
+    @SerializedName("HeaderType")
+    val headerType: String = "none",
     @SerializedName("Path")
     val path: String = "/",
     @SerializedName("HostHeader")
@@ -172,8 +176,10 @@ data class VpnProfile(
         uuid = uuid ?: "",
         password = password ?: "",
         method = (method ?: "").ifBlank { "aes-256-gcm" },
+        vlessEncryption = (vlessEncryption ?: "").ifBlank { "none" },
         flow = flow ?: "",
         transport = transport ?: TransportProtocol.TCP,
+        headerType = (headerType ?: "").ifBlank { "none" },
         path = (path ?: "").ifBlank { "/" },
         hostHeader = hostHeader ?: "",
         serviceName = serviceName ?: "",

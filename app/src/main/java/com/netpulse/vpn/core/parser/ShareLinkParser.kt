@@ -70,6 +70,7 @@ object ShareLinkParser {
         val q = parseQuery(uri.rawQuery)
         val rawFlow = q["flow"].orEmpty()
         val cleanFlow = if (rawFlow.equals("none", ignoreCase = true)) "" else rawFlow
+        val enc = q["encryption"].orEmpty().ifBlank { "none" }
 
         val base = VpnProfile(
             name = remark.ifBlank { "VLESS-${uri.host}" },
@@ -77,6 +78,7 @@ object ShareLinkParser {
             uuid = urlDecode(uri.rawUserInfo.orEmpty()),
             serverAddress = uri.host.orEmpty(),
             serverPort = if (uri.port > 0) uri.port else 443,
+            vlessEncryption = enc,
             flow = cleanFlow
         )
         return applyCommonParams(base, q, defaultTls = TlsMode.None)
@@ -107,6 +109,7 @@ object ShareLinkParser {
             val port = obj.optString("port", "443").toIntOrNull()?.takeIf { it > 0 } ?: 443
             val aid = obj.optString("aid", "0").toIntOrNull() ?: 0
             val net = obj.optString("net", "tcp")
+            val hdrType = obj.optString("type", "none").ifBlank { "none" }
             val tlsStr = obj.optString("tls", "")
             val hostHdr = obj.optString("host", "")
             val sni = obj.optString("sni", "").ifBlank { hostHdr }
@@ -121,6 +124,7 @@ object ShareLinkParser {
                 alterId = aid,
                 method = obj.optString("scy", "auto").ifBlank { "auto" },
                 transport = parseTransport(net),
+                headerType = hdrType,
                 hostHeader = hostHdr,
                 path = path,
                 serviceName = obj.optString("path", ""),
@@ -225,10 +229,12 @@ object ShareLinkParser {
         }
         val sni = q["sni"].orEmpty().ifBlank { q["peer"].orEmpty() }
         val path = q["path"].orEmpty().ifBlank { "/" }
+        val hdrType = q["headertype"].orEmpty().ifBlank { "none" }
         val insecure = q["allowInsecure"].orEmpty()
 
         return base.copy(
             transport = transport,
+            headerType = hdrType,
             tls = tls,
             sni = sni,
             hostHeader = q["host"].orEmpty(),
@@ -244,17 +250,24 @@ object ShareLinkParser {
 
     private fun buildStandardUri(scheme: String, cred: String, p: VpnProfile, remark: String): String {
         val params = mutableListOf("type=${toTransportParam(p.transport)}")
+        if (p.protocol == VpnProtocol.VLESS) {
+            params += "encryption=${urlEncode(p.vlessEncryption.ifBlank { "none" })}"
+        }
         val sec = when (p.tls) {
             TlsMode.Reality -> "reality"
             TlsMode.TLS -> "tls"
             TlsMode.None -> "none"
         }
         params += "security=$sec"
+        if (p.headerType.isNotBlank() && !p.headerType.equals("none", ignoreCase = true)) {
+            params += "headerType=${urlEncode(p.headerType)}"
+        }
         if (p.sni.isNotBlank()) params += "sni=${urlEncode(p.sni)}"
         if (p.hostHeader.isNotBlank()) params += "host=${urlEncode(p.hostHeader)}"
         if ((p.transport == TransportProtocol.WebSocket ||
                 p.transport == TransportProtocol.HTTPUpgrade ||
-                p.transport == TransportProtocol.XHTTP) && p.path.isNotBlank()
+                p.transport == TransportProtocol.XHTTP ||
+                (p.transport == TransportProtocol.TCP && p.headerType.equals("http", ignoreCase = true))) && p.path.isNotBlank()
         ) {
             params += "path=${urlEncode(p.path)}"
         }
@@ -264,7 +277,12 @@ object ShareLinkParser {
         if (p.flow.isNotBlank() && !p.flow.equals("none", ignoreCase = true)) {
             params += "flow=${urlEncode(p.flow)}"
         }
-        if (p.fingerprint.isNotBlank()) params += "fp=${urlEncode(p.fingerprint)}"
+        if (p.fingerprint.isNotBlank() && !p.fingerprint.equals("none", ignoreCase = true)) {
+            params += "fp=${urlEncode(p.fingerprint)}"
+        }
+        if (p.alpn.isNotBlank() && !p.alpn.equals("none", ignoreCase = true)) {
+            params += "alpn=${urlEncode(p.alpn)}"
+        }
         if (p.tls == TlsMode.Reality) {
             if (p.realityPublicKey.isNotBlank()) params += "pbk=${urlEncode(p.realityPublicKey)}"
             if (p.realityShortId.isNotBlank()) params += "sid=${urlEncode(p.realityShortId)}"
@@ -283,13 +301,13 @@ object ShareLinkParser {
             put("aid", p.alterId.toString())
             put("scy", p.method.ifBlank { "auto" })
             put("net", toTransportParam(p.transport))
-            put("type", "none")
+            put("type", p.headerType.ifBlank { "none" })
             put("host", p.hostHeader)
             put("path", if (p.transport == TransportProtocol.gRPC) p.serviceName else p.path)
             put("tls", if (p.tls == TlsMode.TLS) "tls" else "")
             put("sni", p.sni)
-            put("alpn", p.alpn)
-            put("fp", p.fingerprint)
+            put("alpn", if (p.alpn.equals("none", ignoreCase = true)) "" else p.alpn)
+            put("fp", if (p.fingerprint.equals("none", ignoreCase = true)) "" else p.fingerprint)
         }
         val b64 = Base64.getEncoder().encodeToString(obj.toString().toByteArray(StandardCharsets.UTF_8))
         return "vmess://$b64"

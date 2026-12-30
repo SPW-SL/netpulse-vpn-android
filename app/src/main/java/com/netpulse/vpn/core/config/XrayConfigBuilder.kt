@@ -7,8 +7,12 @@ import com.netpulse.vpn.core.model.VpnProfile
 import com.netpulse.vpn.core.model.VpnProtocol
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.ServerSocket
 
 object XrayConfigBuilder {
+
+    private const val PLAIN_BRIDGE_TAG = "plain-bridge-in"
 
     fun build(
         profile: VpnProfile,
@@ -17,6 +21,14 @@ object XrayConfigBuilder {
         vpnMtu: Int = 1500
     ): String {
         val globalBug = if (settings.enableGlobalBugHost) settings.globalBugHostSni else null
+        val realServerHost = profile.effectiveServerAddress(globalBug)
+        val usePlainLoopbackBridge = requiresPlaintextLoopbackBridge(profile, realServerHost)
+        val bridgePort = if (usePlainLoopbackBridge) {
+            allocateLoopbackPort(avoidPort = settings.localProxyPort)
+        } else {
+            0
+        }
+
         val root = JSONObject()
 
         root.put("log", JSONObject().put("loglevel", "warning"))
@@ -97,6 +109,26 @@ object XrayConfigBuilder {
                     )
             )
         }
+
+        // Xray-core v26.7.11+ blocks unencrypted VLESS/Trojan directly to public hosts;
+        // bridging through a local 127.0.0.1 dokodemo-door tunnel inbound to freedom outbound
+        // preserves full compatibility with plain-HTTP zero-rated / Cloudflare WS configs.
+        if (usePlainLoopbackBridge) {
+            inbounds.put(
+                JSONObject()
+                    .put("tag", PLAIN_BRIDGE_TAG)
+                    .put("listen", "127.0.0.1")
+                    .put("port", bridgePort)
+                    .put("protocol", "dokodemo-door")
+                    .put(
+                        "settings",
+                        JSONObject()
+                            .put("address", realServerHost)
+                            .put("port", profile.serverPort)
+                            .put("network", "tcp")
+                    )
+            )
+        }
         root.put("inbounds", inbounds)
 
         val directOutbound = JSONObject()
@@ -106,26 +138,58 @@ object XrayConfigBuilder {
                 "streamSettings",
                 JSONObject().put(
                     "sockopt",
-                    JSONObject()
-                        .put("domainStrategy", "UseIP")
-                        .put(
-                            "happyEyeballs",
-                            JSONObject()
-                                .put("tryDelayMs", 250)
-                                .put("interleave", 2)
-                        )
+                    JSONObject().put(
+                        "happyEyeballs",
+                        JSONObject()
+                            .put("tryDelayMs", 250)
+                            .put("interleave", 2)
+                    )
                 )
             )
 
+        val targetHost = if (usePlainLoopbackBridge) "127.0.0.1" else realServerHost
+        val targetPort = if (usePlainLoopbackBridge) bridgePort else profile.serverPort
+
         val outbounds = JSONArray()
-            .put(buildProxyOutbound(profile, globalBug))
+            .put(buildProxyOutbound(profile, globalBug, targetHost, targetPort))
             .put(directOutbound)
             .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
             .put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
         root.put("outbounds", outbounds)
 
-        root.put("routing", buildRouting(settings, includeTunInbound))
+        root.put("routing", buildRouting(settings, includeTunInbound, usePlainLoopbackBridge))
         return root.toString(2)
+    }
+
+    private fun requiresPlaintextLoopbackBridge(profile: VpnProfile, serverHost: String): Boolean {
+        if (profile.tls != TlsMode.None) return false
+        if (serverHost.equals("127.0.0.1", ignoreCase = true) ||
+            serverHost.equals("localhost", ignoreCase = true) ||
+            serverHost == "::1"
+        ) {
+            return false
+        }
+        return when (profile.protocol) {
+            VpnProtocol.VLESS -> {
+                val enc = profile.vlessEncryption.trim()
+                enc.isEmpty() || enc.equals("none", ignoreCase = true)
+            }
+            VpnProtocol.Trojan -> true
+            else -> false
+        }
+    }
+
+    private fun allocateLoopbackPort(avoidPort: Int): Int {
+        for (candidate in 10819..10849) {
+            if (candidate == avoidPort) continue
+            val free = runCatching {
+                ServerSocket(candidate, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            }.getOrNull()
+            if (free != null && free > 0) return free
+        }
+        return runCatching {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        }.getOrDefault(10819)
     }
 
     fun normalizeVlessFlow(flow: String?, transport: TransportProtocol, tls: TlsMode): String {
@@ -147,8 +211,12 @@ object XrayConfigBuilder {
     /**
      * Xray-core v26+ flat outbound settings format (settings.vnext and settings.servers were removed in v26).
      */
-    private fun buildProxyOutbound(profile: VpnProfile, globalBugHost: String?): JSONObject {
-        val serverHost = profile.effectiveServerAddress(globalBugHost)
+    private fun buildProxyOutbound(
+        profile: VpnProfile,
+        globalBugHost: String?,
+        connectHost: String,
+        connectPort: Int
+    ): JSONObject {
         val sni = profile.effectiveSni(globalBugHost)
         val hostHeader = profile.effectiveHostHeader(globalBugHost)
 
@@ -156,11 +224,12 @@ object XrayConfigBuilder {
 
         when (profile.protocol) {
             VpnProtocol.VLESS -> {
+                val enc = profile.vlessEncryption.trim().ifBlank { "none" }
                 val flatSettings = JSONObject()
-                    .put("address", serverHost)
-                    .put("port", profile.serverPort)
+                    .put("address", connectHost)
+                    .put("port", connectPort)
                     .put("id", profile.uuid.trim())
-                    .put("encryption", "none")
+                    .put("encryption", enc)
                     .put("level", 8)
 
                 val validFlow = normalizeVlessFlow(profile.flow, profile.transport, profile.tls)
@@ -174,8 +243,8 @@ object XrayConfigBuilder {
 
             VpnProtocol.VMess -> {
                 val flatSettings = JSONObject()
-                    .put("address", serverHost)
-                    .put("port", profile.serverPort)
+                    .put("address", connectHost)
+                    .put("port", connectPort)
                     .put("id", profile.uuid.trim())
                     .put("security", normalizeVmessSecurity(profile.method))
                     .put("level", 8)
@@ -186,8 +255,8 @@ object XrayConfigBuilder {
 
             VpnProtocol.Trojan -> {
                 val flatSettings = JSONObject()
-                    .put("address", serverHost)
-                    .put("port", profile.serverPort)
+                    .put("address", connectHost)
+                    .put("port", connectPort)
                     .put("password", profile.password)
                     .put("level", 8)
 
@@ -197,8 +266,8 @@ object XrayConfigBuilder {
 
             VpnProtocol.Shadowsocks -> {
                 val flatSettings = JSONObject()
-                    .put("address", serverHost)
-                    .put("port", profile.serverPort)
+                    .put("address", connectHost)
+                    .put("port", connectPort)
                     .put("method", profile.method.ifBlank { "aes-256-gcm" })
                     .put("password", profile.password)
                     .put("level", 8)
@@ -213,8 +282,8 @@ object XrayConfigBuilder {
                     "settings",
                     JSONObject()
                         .put("version", 2)
-                        .put("address", serverHost)
-                        .put("port", profile.serverPort)
+                        .put("address", connectHost)
+                        .put("port", connectPort)
                 )
             }
         }
@@ -277,12 +346,17 @@ object XrayConfigBuilder {
             val tlsObj = JSONObject()
                 .put("serverName", sni)
                 .put("allowInsecure", profile.allowInsecure)
-                .put("fingerprint", profile.fingerprint.ifBlank { "chrome" })
 
-            if (profile.alpn.isNotBlank()) {
+            val fp = profile.fingerprint.trim()
+            if (fp.isNotEmpty() && !fp.equals("none", ignoreCase = true)) {
+                tlsObj.put("fingerprint", fp)
+            }
+
+            val cleanAlpn = profile.alpn.trim()
+            if (cleanAlpn.isNotEmpty() && !cleanAlpn.equals("none", ignoreCase = true)) {
                 val arr = JSONArray()
-                profile.alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { arr.put(it) }
-                tlsObj.put("alpn", arr)
+                cleanAlpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { arr.put(it) }
+                if (arr.length() > 0) tlsObj.put("alpn", arr)
             } else if (profile.transport == TransportProtocol.WebSocket || profile.transport == TransportProtocol.HTTPUpgrade) {
                 tlsObj.put("alpn", JSONArray().put("http/1.1"))
             } else if (profile.transport == TransportProtocol.gRPC) {
@@ -291,11 +365,14 @@ object XrayConfigBuilder {
 
             stream.put("tlsSettings", tlsObj)
         } else if (profile.tls == TlsMode.Reality) {
+            val fp = profile.fingerprint.trim().let {
+                if (it.isEmpty() || it.equals("none", ignoreCase = true)) "chrome" else it
+            }
             stream.put(
                 "realitySettings",
                 JSONObject()
                     .put("serverName", sni)
-                    .put("fingerprint", profile.fingerprint.ifBlank { "chrome" })
+                    .put("fingerprint", fp)
                     .put("publicKey", profile.realityPublicKey)
                     .put("shortId", profile.realityShortId)
             )
@@ -346,14 +423,58 @@ object XrayConfigBuilder {
                 }
                 stream.put("xhttpSettings", xhObj)
             }
-            TransportProtocol.TCP -> Unit
+            TransportProtocol.TCP -> {
+                if (profile.headerType.equals("http", ignoreCase = true)) {
+                    val reqHeaders = JSONObject()
+                    if (hostHeader.isNotBlank()) {
+                        val hostArr = JSONArray()
+                        hostHeader.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { hostArr.put(it) }
+                        reqHeaders.put("Host", hostArr)
+                    }
+                    reqHeaders.put(
+                        "User-Agent",
+                        JSONArray().put("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+                    )
+                    reqHeaders.put("Accept-Encoding", JSONArray().put("gzip, deflate"))
+                    reqHeaders.put("Connection", JSONArray().put("keep-alive"))
+                    reqHeaders.put("Pragma", "no-cache")
+
+                    val pathArr = JSONArray()
+                    profile.path.ifBlank { "/" }.split(',').map { it.trim().ifBlank { "/" } }.forEach { pathArr.put(it) }
+
+                    val headerObj = JSONObject()
+                        .put("type", "http")
+                        .put(
+                            "request",
+                            JSONObject()
+                                .put("version", "1.1")
+                                .put("method", "GET")
+                                .put("path", pathArr)
+                                .put("headers", reqHeaders)
+                        )
+                    stream.put("tcpSettings", JSONObject().put("header", headerObj))
+                }
+            }
         }
 
         return stream
     }
 
-    private fun buildRouting(settings: AppSettings, includeTunInbound: Boolean): JSONObject {
+    private fun buildRouting(
+        settings: AppSettings,
+        includeTunInbound: Boolean,
+        usePlainLoopbackBridge: Boolean
+    ): JSONObject {
         val rules = JSONArray()
+
+        if (usePlainLoopbackBridge) {
+            rules.put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("inboundTag", JSONArray().put(PLAIN_BRIDGE_TAG))
+                    .put("outboundTag", "direct")
+            )
+        }
 
         if (includeTunInbound) {
             rules.put(

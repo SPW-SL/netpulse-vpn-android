@@ -6,6 +6,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.netpulse.vpn.BuildConfig
 import com.netpulse.vpn.core.model.AppSettings
 import com.netpulse.vpn.core.model.ConnectionState
 import com.netpulse.vpn.core.model.DailyUsageEntry
@@ -24,12 +25,16 @@ import com.netpulse.vpn.core.storage.TunnelRuntimeBus
 import com.netpulse.vpn.core.tools.BugHostScanResult
 import com.netpulse.vpn.core.tools.NetModTools
 import com.netpulse.vpn.core.tools.PayloadRequest
+import com.netpulse.vpn.core.update.AppReleaseInfo
+import com.netpulse.vpn.core.update.AppUpdater
+import com.netpulse.vpn.core.update.UpdateUiState
 import com.netpulse.vpn.service.NetPulseVpnService
 import com.netpulse.vpn.service.NetworkAutoSwitchManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -67,6 +72,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _installedApps = MutableStateFlow<List<InstalledAppItem>>(emptyList())
     val installedApps: StateFlow<List<InstalledAppItem>> = _installedApps.asStateFlow()
 
+    private val _updateUiState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateUiState: StateFlow<UpdateUiState> = _updateUiState.asStateFlow()
+    private var updateCheckSucceededOnce = false
+
     val connectionState = TunnelRuntimeBus.connectionState
     val connectedSinceMs = TunnelRuntimeBus.connectedSinceMs
     val usageSnapshot = TunnelRuntimeBus.usageSnapshot
@@ -82,11 +91,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val snap = storage.getCurrentSnapshot(_appState.value.settings)
         TunnelRuntimeBus.pushTelemetry(snap, speedHistory.value)
         refreshPublicIp()
+        checkForAppUpdates(silent = true)
 
         viewModelScope.launch {
             TunnelRuntimeBus.stateVersion.collect { version ->
                 if (version > 0L) {
                     _appState.value = storage.loadState()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            TunnelRuntimeBus.connectionState.collect { st ->
+                if (st == ConnectionState.CONNECTED && !updateCheckSucceededOnce) {
+                    checkForAppUpdates(silent = true)
                 }
             }
         }
@@ -231,13 +249,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list.add(profile)
         }
         val selectedId = _appState.value.settings.selectedProfileId ?: profile.id
+        val baseSettings = _appState.value.settings.copy(selectedProfileId = selectedId)
         val next = _appState.value.copy(
             profiles = list,
-            settings = _appState.value.settings.copy(selectedProfileId = selectedId)
+            settings = ensureAutoSwitchIds(baseSettings, list)
         )
         _appState.value = next
         storage.saveState(next)
         emitToast("Saved '${profile.name}'")
+
+        if (selectedId == profile.id && isTunnelActiveOrConnecting()) {
+            TunnelRuntimeBus.appendLog("[INFO] Active server '${profile.name}' edited — reloading tunnel...")
+            NetPulseVpnService.startTunnel(getApplication())
+        }
     }
 
     fun deleteProfile(profile: VpnProfile) {
@@ -561,5 +585,92 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnectVpn() {
         NetPulseVpnService.stopTunnel(getApplication())
+    }
+
+    fun checkForAppUpdates(silent: Boolean = false) {
+        val curState = _updateUiState.value
+        if (curState is UpdateUiState.Checking || curState is UpdateUiState.Downloading) return
+        viewModelScope.launch {
+            if (!silent) {
+                _updateUiState.value = UpdateUiState.Checking
+            }
+            runCatching {
+                AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+            }.onSuccess { info ->
+                updateCheckSucceededOnce = true
+                if (info.isUpdateAvailable) {
+                    _updateUiState.value = UpdateUiState.UpdateAvailable(info)
+                    if (!silent) {
+                        emitToast("New version ${info.versionTag} is available!")
+                    }
+                } else {
+                    _updateUiState.value = UpdateUiState.UpToDate(BuildConfig.VERSION_NAME)
+                    if (!silent) {
+                        emitToast("You already have the latest version (v${BuildConfig.VERSION_NAME}).")
+                    }
+                }
+            }.onFailure { e ->
+                if (!silent) {
+                    _updateUiState.value = UpdateUiState.Error(
+                        e.message ?: "Could not reach GitHub Releases. Connect VPN first if on a zero-rated package."
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(release: AppReleaseInfo) {
+        if (_updateUiState.value is UpdateUiState.Downloading) return
+        viewModelScope.launch {
+            _updateUiState.value = UpdateUiState.Downloading(
+                release = release,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes,
+                progressPercent = 0
+            )
+            runCatching {
+                AppUpdater.downloadReleaseApk(
+                    context = getApplication(),
+                    release = release
+                ) { readBytes, totalBytes, pct ->
+                    _updateUiState.value = UpdateUiState.Downloading(
+                        release = release,
+                        downloadedBytes = readBytes,
+                        totalBytes = totalBytes,
+                        progressPercent = pct
+                    )
+                }
+            }.onSuccess { apkFile ->
+                TunnelRuntimeBus.appendLog("[INFO] Downloaded update ${release.versionTag} (${apkFile.name}).")
+                val launched = runCatching {
+                    AppUpdater.launchApkInstaller(getApplication(), apkFile)
+                }.getOrDefault(false)
+                _updateUiState.value = UpdateUiState.ReadyToInstall(
+                    release = release,
+                    apkFilePath = apkFile.absolutePath,
+                    needsUnknownSourcePermission = !launched
+                )
+            }.onFailure { e ->
+                _updateUiState.value = UpdateUiState.Error(
+                    e.message ?: "Update download failed. Please check your connection and retry."
+                )
+            }
+        }
+    }
+
+    fun installReadyUpdate(release: AppReleaseInfo, apkPath: String) {
+        val file = File(apkPath)
+        if (!file.exists()) {
+            downloadAndInstallUpdate(release)
+            return
+        }
+        val launched = runCatching {
+            AppUpdater.launchApkInstaller(getApplication(), file)
+        }.getOrDefault(false)
+        _updateUiState.value = UpdateUiState.ReadyToInstall(
+            release = release,
+            apkFilePath = apkPath,
+            needsUnknownSourcePermission = !launched
+        )
     }
 }

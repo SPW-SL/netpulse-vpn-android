@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCode
@@ -107,6 +108,7 @@ import com.netpulse.vpn.core.storage.TunnelRuntimeBus
 import com.netpulse.vpn.core.tools.NetModTools
 import com.netpulse.vpn.core.tools.PayloadInjectionMode
 import com.netpulse.vpn.core.tools.PayloadRequest
+import com.netpulse.vpn.core.update.UpdateUiState
 import com.netpulse.vpn.ui.theme.AccentAmber
 import com.netpulse.vpn.ui.theme.AccentCyan
 import com.netpulse.vpn.ui.theme.AccentGreen
@@ -138,6 +140,7 @@ fun NetPulseScreen(
     val publicIp by viewModel.publicIpLabel.collectAsState()
     val pendingNpv by viewModel.pendingPasswordNpv.collectAsState()
     val lastError by viewModel.lastErrorMessage.collectAsState()
+    val updateState by viewModel.updateUiState.collectAsState()
 
     val settings = appState.settings
     var currentTab by remember { mutableIntStateOf(0) }
@@ -149,6 +152,10 @@ fun NetPulseScreen(
     var qrContentToDisplay by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showSubDialog by remember { mutableStateOf(false) }
     var showManualPasteDialog by remember { mutableStateOf(false) }
+    var showAboutUpdateDialog by remember { mutableStateOf(false) }
+
+    val hasUpdateBadge = updateState is UpdateUiState.UpdateAvailable ||
+        updateState is UpdateUiState.ReadyToInstall
 
     val handleSmartPaste: () -> Unit = {
         val clip = pasteFromClipboard(context)
@@ -185,6 +192,8 @@ fun NetPulseScreen(
                 connState = connState,
                 timerText = timerText,
                 isSimpleMode = settings.isSimpleMode,
+                hasUpdateBadge = hasUpdateBadge,
+                onOpenAboutUpdate = { showAboutUpdateDialog = true },
                 onToggleSimple = { simple ->
                     viewModel.updateSettings { it.copy(isSimpleMode = simple) }
                     if (simple) currentTab = 0
@@ -236,7 +245,12 @@ fun NetPulseScreen(
                     onSmartFastest = {
                         viewModel.pingAllAndSort { onRequestStartVpn() }
                     },
-                    onPasteClipboard = handleSmartPaste
+                    onPasteClipboard = handleSmartPaste,
+                    onEditSelected = { sel ->
+                        if (!sel.isLocked) editingProfile = sel
+                    },
+                    onAddManual = { showCreateDialog = true },
+                    onOpenAboutUpdate = { showAboutUpdateDialog = true }
                 )
 
                 1 -> ServersPage(
@@ -347,7 +361,7 @@ fun NetPulseScreen(
     }
 
     if (showCreateDialog || editingProfile != null) {
-        ProfileEditorDialog(
+        NetModV2RayEditorDialog(
             initial = editingProfile,
             onDismiss = {
                 showCreateDialog = false
@@ -358,6 +372,13 @@ fun NetPulseScreen(
                 showCreateDialog = false
                 editingProfile = null
             }
+        )
+    }
+
+    if (showAboutUpdateDialog) {
+        AboutAndUpdateDialog(
+            viewModel = viewModel,
+            onDismiss = { showAboutUpdateDialog = false }
         )
     }
 
@@ -435,6 +456,8 @@ private fun TopHeaderBar(
     connState: ConnectionState,
     timerText: String,
     isSimpleMode: Boolean,
+    hasUpdateBadge: Boolean,
+    onOpenAboutUpdate: () -> Unit,
     onToggleSimple: (Boolean) -> Unit
 ) {
     val dotColor = when (connState) {
@@ -449,7 +472,7 @@ private fun TopHeaderBar(
             .fillMaxWidth()
             .background(Color(0xFF0E1424))
             .statusBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -482,15 +505,48 @@ private fun TopHeaderBar(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(9.dp))
-                .background(BgMain)
-                .border(1.dp, BorderSubtle, RoundedCornerShape(9.dp))
-                .padding(2.dp)
-        ) {
-            ModePillOption("Simple", selected = isSimpleMode) { onToggleSimple(true) }
-            ModePillOption("Advanced", selected = !isSimpleMode) { onToggleSimple(false) }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(BgMain)
+                    .border(
+                        1.dp,
+                        if (hasUpdateBadge) AccentGreen else BorderSubtle,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .clickable(onClick = onOpenAboutUpdate),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.Info,
+                    contentDescription = "Update & About",
+                    tint = if (hasUpdateBadge) AccentGreen else AccentCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+                if (hasUpdateBadge) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(3.dp)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(AccentGreen)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(BgMain)
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(9.dp))
+                    .padding(2.dp)
+            ) {
+                ModePillOption("Simple", selected = isSimpleMode) { onToggleSimple(true) }
+                ModePillOption("Advanced", selected = !isSimpleMode) { onToggleSimple(false) }
+            }
         }
     }
 }
@@ -523,9 +579,13 @@ private fun DashboardPage(
     isSimpleMode: Boolean,
     onToggleConnect: () -> Unit,
     onSmartFastest: () -> Unit,
-    onPasteClipboard: () -> Unit
+    onPasteClipboard: () -> Unit,
+    onEditSelected: (VpnProfile) -> Unit,
+    onAddManual: () -> Unit,
+    onOpenAboutUpdate: () -> Unit
 ) {
     val appState by viewModel.appState.collectAsState()
+    val updateState by viewModel.updateUiState.collectAsState()
     val settings = appState.settings
     val profiles = appState.profiles
     val selectedProfile = viewModel.getSelectedProfile()
@@ -547,6 +607,31 @@ private fun DashboardPage(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 1-Tap In-App Update Available Banner
+        if (updateState is UpdateUiState.UpdateAvailable) {
+            val rel = (updateState as UpdateUiState.UpdateAvailable).release
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(AccentGreen.copy(alpha = 0.14f))
+                    .border(1.dp, AccentGreen, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenAboutUpdate)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "🎉 Update ${rel.versionTag} available — Tap to update in-app",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AccentGreen,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("UPDATE ▸", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = AccentCyan)
+            }
+        }
+
         // HERO 1-TAP CONNECT CARD
         CyberCard {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
@@ -602,54 +687,96 @@ private fun DashboardPage(
 
                 Spacer(Modifier.height(14.dp))
 
-                // Server Selector Box
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
+                // Server Selector Box + Direct NetMod-style Edit & Add Buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(BgInput)
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                                .clickable { if (profiles.isNotEmpty()) dropdownExpanded = true }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = selectedProfile?.name ?: "No Server — Tap Paste or +",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = selectedProfile?.transportSummary ?: "VLESS • VMess • Trojan • SS • HY2 • .npv",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary
+                                )
+                            }
+                            Text(
+                                text = selectedProfile?.pingDisplay ?: "▾",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AccentGreen
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = dropdownExpanded,
+                            onDismissRequest = { dropdownExpanded = false }
+                        ) {
+                            profiles.forEach { p ->
+                                DropdownMenuItem(
+                                    text = { Text("${p.name} (${p.pingDisplay})") },
+                                    onClick = {
+                                        viewModel.selectProfile(p)
+                                        dropdownExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (selectedProfile != null && !selectedProfile.isLocked) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(BgInput)
+                                .border(1.dp, AccentCyan.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                .clickable { onEditSelected(selectedProfile) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = "Edit V2Ray Config",
+                                tint = AccentCyan,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .size(44.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(BgInput)
                             .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
-                            .clickable { if (profiles.isNotEmpty()) dropdownExpanded = true }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .clickable(onClick = onAddManual),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = selectedProfile?.name ?: "No Server — Tap Paste Link below",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = selectedProfile?.transportSummary ?: "VLESS • VMess • Trojan • SS • HY2 • .npv",
-                                fontSize = 11.sp,
-                                color = TextSecondary
-                            )
-                        }
-                        Text(
-                            text = selectedProfile?.pingDisplay ?: "▾",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = AccentGreen
+                        Icon(
+                            Icons.Default.Add,
+                            contentDescription = "New V2Ray Config",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
-                    }
-
-                    DropdownMenu(
-                        expanded = dropdownExpanded,
-                        onDismissRequest = { dropdownExpanded = false }
-                    ) {
-                        profiles.forEach { p ->
-                            DropdownMenuItem(
-                                text = { Text("${p.name} (${p.pingDisplay})") },
-                                onClick = {
-                                    viewModel.selectProfile(p)
-                                    dropdownExpanded = false
-                                }
-                            )
-                        }
                     }
                 }
 
@@ -1362,92 +1489,9 @@ private fun SettingsAndLogsPage(viewModel: MainViewModel) {
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun ProfileEditorDialog(
-    initial: VpnProfile?,
-    onDismiss: () -> Unit,
-    onSave: (VpnProfile) -> Unit
-) {
-    val base = initial ?: VpnProfile()
-    var name by remember { mutableStateOf(base.name) }
-    var protocol by remember { mutableStateOf(base.protocol) }
-    var host by remember { mutableStateOf(base.serverAddress) }
-    var port by remember { mutableStateOf(base.serverPort.toString()) }
-    var cred by remember {
-        mutableStateOf(
-            if (base.protocol == VpnProtocol.VLESS || base.protocol == VpnProtocol.VMess) base.uuid else base.password
-        )
+        AboutAndUpdateCards(viewModel = viewModel)
     }
-    var transport by remember { mutableStateOf(base.transport) }
-    var tls by remember { mutableStateOf(base.tls) }
-    var sni by remember { mutableStateOf(base.sni) }
-    var bugHost by remember { mutableStateOf(base.bugHostOverride) }
-    var path by remember { mutableStateOf(base.path) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = BgCard,
-        title = { Text(if (initial == null) "Add VPN Server" else "Edit VPN Server", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") }, singleLine = true)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    VpnProtocol.entries.forEach { p ->
-                        FilterChip(selected = protocol == p, onClick = { protocol = p }, label = { Text(p.name, fontSize = 11.sp) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Server IP / Host") }, singleLine = true, modifier = Modifier.weight(2f))
-                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.weight(1f))
-                }
-                OutlinedTextField(value = cred, onValueChange = { cred = it }, label = { Text("UUID or Password") }, singleLine = true)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TransportProtocol.entries.forEach { t ->
-                        FilterChip(selected = transport == t, onClick = { transport = t }, label = { Text(t.name, fontSize = 11.sp) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TlsMode.entries.forEach { m ->
-                        FilterChip(selected = tls == m, onClick = { tls = m }, label = { Text(m.name, fontSize = 11.sp) })
-                    }
-                }
-                OutlinedTextField(value = sni, onValueChange = { sni = it }, label = { Text("TLS SNI") }, singleLine = true)
-                OutlinedTextField(value = bugHost, onValueChange = { bugHost = it }, label = { Text("Bug Host Override (Zero-Rated SNI)") }, singleLine = true)
-                OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("WS Path / gRPC Service") }, singleLine = true)
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                if (host.isBlank()) return@Button
-                val isUuidProto = protocol == VpnProtocol.VLESS || protocol == VpnProtocol.VMess
-                onSave(
-                    base.copy(
-                        name = name.ifBlank { "$protocol-${host.trim()}" },
-                        protocol = protocol,
-                        serverAddress = host.trim(),
-                        serverPort = (port.toIntOrNull() ?: 443).coerceIn(1, 65535),
-                        uuid = if (isUuidProto) cred.trim() else "",
-                        password = if (!isUuidProto) cred.trim() else "",
-                        transport = transport,
-                        tls = tls,
-                        sni = sni.trim(),
-                        bugHostOverride = bugHost.trim(),
-                        path = path.ifBlank { "/" },
-                        serviceName = if (transport == TransportProtocol.gRPC) path.trim() else base.serviceName
-                    )
-                )
-            }) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
 }
 
 @Composable

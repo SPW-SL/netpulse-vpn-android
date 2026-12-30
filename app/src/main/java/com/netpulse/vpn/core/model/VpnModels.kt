@@ -146,22 +146,24 @@ data class VpnProfile(
     }
 
     fun effectiveSni(globalBugHost: String?): String {
+        val addr = serverAddress.trim()
+        val addrIsIp = addr.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || addr.contains(':')
         return when {
             bugHostOverride.isNotBlank() -> bugHostOverride.trim()
             !globalBugHost.isNullOrBlank() -> globalBugHost.trim()
             sni.isNotBlank() -> sni.trim()
             hostHeader.isNotBlank() -> hostHeader.trim()
-            else -> serverAddress.trim()
+            !addrIsIp -> addr
+            else -> ""
         }
     }
 
     fun effectiveHostHeader(globalBugHost: String?): String {
         return when {
+            hostHeader.isNotBlank() -> hostHeader.trim()
             bugHostOverride.isNotBlank() && !swapHostWithBugHost -> bugHostOverride.trim()
             !globalBugHost.isNullOrBlank() && !swapHostWithBugHost -> globalBugHost.trim()
-            hostHeader.isNotBlank() -> hostHeader.trim()
-            sni.isNotBlank() -> sni.trim()
-            else -> serverAddress.trim()
+            else -> ""
         }
     }
 
@@ -213,7 +215,7 @@ data class AppSettings(
     val isSimpleMode: Boolean = true,
     val selectedProfileId: String? = null,
     val autoConnectOnBoot: Boolean = false,
-    val enableSmartFailover: Boolean = true,
+    val enableSmartFailover: Boolean = false,
     val failoverIntervalSec: Int = 12,
     val enableNetworkAutoSwitch: Boolean = false,
     val wifiProfileId: String? = null,

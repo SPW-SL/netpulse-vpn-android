@@ -198,7 +198,7 @@ object ShareLinkParser {
         val (cleanUri, remark) = splitFragment(normalized)
         val uri = URI(cleanUri)
         val q = parseQuery(uri.rawQuery)
-        val insecure = q["insecure"].orEmpty()
+        val insecure = q["insecure"].orEmpty().ifBlank { q["allowinsecure"].orEmpty() }
 
         return VpnProfile(
             name = remark.ifBlank { "HY2-${uri.host}" },
@@ -230,7 +230,7 @@ object ShareLinkParser {
         val sni = q["sni"].orEmpty().ifBlank { q["peer"].orEmpty() }
         val path = q["path"].orEmpty().ifBlank { "/" }
         val hdrType = q["headertype"].orEmpty().ifBlank { "none" }
-        val insecure = q["allowInsecure"].orEmpty()
+        val insecure = q["allowinsecure"].orEmpty().ifBlank { q["insecure"].orEmpty() }
 
         return base.copy(
             transport = transport,
@@ -239,7 +239,7 @@ object ShareLinkParser {
             sni = sni,
             hostHeader = q["host"].orEmpty(),
             path = path,
-            serviceName = q["serviceName"].orEmpty(),
+            serviceName = q["servicename"].orEmpty(),
             fingerprint = q["fp"].orEmpty().ifBlank { "chrome" },
             alpn = q["alpn"].orEmpty(),
             realityPublicKey = q["pbk"].orEmpty(),

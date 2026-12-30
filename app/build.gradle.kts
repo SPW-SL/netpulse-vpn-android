@@ -38,8 +38,8 @@ android {
         applicationId = "com.netpulse.vpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 101
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -59,11 +59,17 @@ android {
     signingConfigs {
         create("communityRelease") {
             val ksPath = System.getenv("NETPULSE_KEYSTORE_PATH")
+            val repoKs = file("keystore/netpulse-community.jks")
             if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
                 storeFile = file(ksPath)
                 storePassword = System.getenv("NETPULSE_KEYSTORE_PASSWORD") ?: "netpulse123"
                 keyAlias = System.getenv("NETPULSE_KEY_ALIAS") ?: "netpulse"
                 keyPassword = System.getenv("NETPULSE_KEY_PASSWORD") ?: "netpulse123"
+            } else if (repoKs.exists()) {
+                storeFile = repoKs
+                storePassword = "netpulse123"
+                keyAlias = "netpulse"
+                keyPassword = "netpulse123"
             } else {
                 val fallbackKs = layout.buildDirectory.file("signing/community-release.jks").get().asFile
                 if (!fallbackKs.exists()) {

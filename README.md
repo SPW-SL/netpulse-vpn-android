@@ -22,7 +22,9 @@
   - **Simple Mode**: 1-Tap glowing Connect Ring, live 60-second dual-line speed chart, daily/monthly quota bar, clipboard/QR/`.npv` quick paste, `⚡ Smart Fastest` server selector, and quick automation switches.
   - **Advanced Mode**: Unlocks 5 tabs (`Home`, `Servers`, `Data`, `Tools`, `Settings & Logs`).
 - **Native `Xray-core v26` Android TUN Engine (`AndroidLibXrayLite`)**:
-  - Supports **`VLESS`** (`Reality`, `XTLS-RPRX-Vision`, `WebSocket`, `gRPC`, `HTTPUpgrade`, `TLS`), **`VMess`**, **`Trojan`**, **`Shadowsocks`**, and **`Hysteria2`** (`Salamander` obfs) with automatic Cloudflare WebSocket `http/1.1` ALPN & `flow=none` sanitization.
+  - Supports **`VLESS`** (`Reality`, `XTLS-RPRX-Vision`, `WebSocket`, `gRPC`, `HTTPUpgrade`, `XHTTP`, `TLS`), **`VMess`**, **`Trojan`**, **`Shadowsocks`**, and **`Hysteria2`** (`Salamander` obfs) with `Xray v26+` flat outbound schema, TCP-tunneled DNS, automatic Cloudflare WebSocket `http/1.1` ALPN, and `flow=none` sanitization.
+- **Auto-Switch V2Ray Link (Wi-Fi ↔ Mobile Data)**:
+  - Assign separate V2Ray/VPN profiles for **📶 Wi-Fi** and **📱 Mobile Data** — NetPulse monitors your underlying non-VPN radio and automatically switches the selected V2Ray link (and hot-swaps the active VPN tunnel seamlessly if connected!) whenever your phone transitions between Wi-Fi and 4G/5G Mobile Data.
 - **Cross-Platform `.npv` / `npv://` Locked Configs (Windows ↔ Android)**:
   - Uses the exact same **PBKDF2-SHA256 + AES-256-GCM** `NPV1` vault format as [NetPulse VPN for Windows](https://github.com/SPW-SL/netpulse-vpn) — export a locked `.npv` profile on your PC and import/unlock it directly on your Android phone (or vice-versa)!
 - **Live Notification Speed Bar, Data Quotas & Auto-Cutoff**:

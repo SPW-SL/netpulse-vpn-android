@@ -10,7 +10,8 @@ local.properties
 # Downloaded Native Core AAR (fetched automatically by Gradle fetchLibv2ray task)
 app/libs/*.aar
 
-# Keystores
+# Keystores (keep open-source community release key consistent across upgrades)
 *.jks
+!app/keystore/netpulse-community.jks
 *.keystore
 dist/

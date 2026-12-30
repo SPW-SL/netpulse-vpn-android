@@ -21,8 +21,12 @@
 - **Dual Interface (`Simple Mode` & `Advanced Mode`)**:
   - **Simple Mode**: 1-Tap glowing Connect Ring, live 60-second dual-line speed chart, daily/monthly quota bar, clipboard/QR/`.npv` quick paste, `⚡ Smart Fastest` server selector, and quick automation switches.
   - **Advanced Mode**: Unlocks 5 tabs (`Home`, `Servers`, `Data`, `Tools`, `Settings & Logs`).
+- **NetMod-Style Full-Screen V2Ray Editor**:
+  - Clean full-screen configuration editor modeled on NetMod (`Remarks`, `Address` & `Port`, `Encrypt method`, `Flow`, `User ID` / `Password`, `Transfer protocol`, `Header type`, `Host`, `Path`, `TLS type`, `SNI`, `Fingerprint`, `ALPN`) — accessible in 1 tap right from the Home screen (`✏️`) or Servers tab.
 - **Native `Xray-core v26` Android TUN Engine (`AndroidLibXrayLite`)**:
-  - Supports **`VLESS`** (`Reality`, `XTLS-RPRX-Vision`, `WebSocket`, `gRPC`, `HTTPUpgrade`, `XHTTP`, `TLS`), **`VMess`**, **`Trojan`**, **`Shadowsocks`**, and **`Hysteria2`** (`Salamander` obfs) with `Xray v26+` flat outbound schema, TCP-tunneled DNS, automatic Cloudflare WebSocket `http/1.1` ALPN, and `flow=none` sanitization.
+  - Supports **`VLESS`** (`Reality`, `XTLS-RPRX-Vision`, `WebSocket`, `gRPC`, `HTTPUpgrade`, `XHTTP`, `TLS`, and **plain-HTTP `security=none`** via automatic loopback tunnel bridge), **`VMess`**, **`Trojan`**, **`Shadowsocks`**, and **`Hysteria2`** (`Salamander` obfs).
+- **1-Tap In-App Self-Updater**:
+  - Built-in GitHub release checker & downloader automatically picks your phone's exact CPU architecture (`arm64-v8a` / `armeabi-v7a` / `universal`), downloads with a live progress bar, and launches the Android upgrade prompt without opening a browser.
 - **Auto-Switch V2Ray Link (Wi-Fi ↔ Mobile Data)**:
   - Assign separate V2Ray/VPN profiles for **📶 Wi-Fi** and **📱 Mobile Data** — NetPulse monitors your underlying non-VPN radio and automatically switches the selected V2Ray link (and hot-swaps the active VPN tunnel seamlessly if connected!) whenever your phone transitions between Wi-Fi and 4G/5G Mobile Data.
 - **Cross-Platform `.npv` / `npv://` Locked Configs (Windows ↔ Android)**:
@@ -30,13 +34,8 @@
 - **Live Notification Speed Bar, Data Quotas & Auto-Cutoff**:
   - Persistent notification displays live **`↓ Download  ↑ Upload • Today's Data`** with a 1-tap `Disconnect` button.
   - 7-day usage bar chart, configurable **Daily (MB)** and **Monthly (GB)** caps, **80% warning notifications**, and optional **100% auto-disconnect**.
-- **Android OS Automation & Per-App Split Tunneling**:
-  - **1-Tap Quick Settings Tile** in Android's swipe-down status bar.
-  - **Auto-Connect on Phone Boot** (`BOOT_COMPLETED` receiver) & **Smart Failover** watchdog.
-  - **Per-App VPN Filter**: Choose specific Android apps to tunnel or bypass.
-  - **Wi-Fi Hotspot Proxy Sharing**: Share your VPN tunnel over Android Wi-Fi Hotspot (`0.0.0.0:10808`).
-- **Built-in NetMod Tools**:
-  - **HTTP Payload & Header Generator**, **Concurrent SNI / CDN Bug Host Scanner**, **QR Code Generator & Gallery QR Scanner**, and **Through-Tunnel Speed Benchmark**.
+- **Android OS Automation, Per-App VPN & About `@SPW-SL`**:
+  - **1-Tap Quick Settings Tile**, **Auto-Connect on Phone Boot**, **Smart Failover**, **Per-App Split Tunneling**, **Wi-Fi Hotspot Proxy Sharing**, **NetMod Payload/SNI Tools**, and built-in **About & Developer (`@SPW-SL`)** hub.
 
 ---
 

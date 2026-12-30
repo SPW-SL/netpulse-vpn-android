@@ -12,6 +12,8 @@ import com.netpulse.vpn.core.security.LockedConfigOptions
 import com.netpulse.vpn.core.tools.NetModTools
 import com.netpulse.vpn.core.tools.PayloadInjectionMode
 import com.netpulse.vpn.core.tools.PayloadRequest
+import com.netpulse.vpn.core.update.AppUpdater
+import com.netpulse.vpn.core.update.ReleaseAssetItem
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -56,6 +58,63 @@ class CoreEngineTest {
         assertEquals("meetzoom.errorsudo.dev", stream.getJSONObject("wsSettings").getString("host"))
 
         validateWithLocalXrayBinaryIfPresent(rawConfig, "VLESS_WS_TLS")
+    }
+
+    @Test
+    fun plainHttpVlessAndTcpHeaderHttp_bridgesViaLoopbackAndPassesXray26Validation() {
+        val plainWsLink = "vless://c92be24f-b4f6-44f9-cb6b-cac54bfd2900@meetzoom.errorsudo.dev:8443?encryption=none&security=none&type=ws&host=m.youtube.com&path=%2F#A260-atpk5cov"
+        val profile = ShareLinkParser.parseSingle(plainWsLink)
+        assertEquals(TlsMode.None, profile.tls)
+        assertEquals("m.youtube.com", profile.hostHeader)
+
+        val rawConfig = XrayConfigBuilder.build(profile, AppSettings())
+        val json = JSONObject(rawConfig)
+
+        // Verify proxy outbound points to 127.0.0.1 loopback bridge and dokodemo-door points to real server
+        val proxyOutbound = json.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("127.0.0.1", proxyOutbound.getJSONObject("settings").getString("address"))
+        assertEquals("m.youtube.com", proxyOutbound.getJSONObject("streamSettings").getJSONObject("wsSettings").getString("host"))
+
+        val inbounds = json.getJSONArray("inbounds")
+        val bridgeInbound = inbounds.getJSONObject(inbounds.length() - 1)
+        assertEquals("plain-bridge-in", bridgeInbound.getString("tag"))
+        assertEquals("dokodemo-door", bridgeInbound.getString("protocol"))
+        assertEquals("meetzoom.errorsudo.dev", bridgeInbound.getJSONObject("settings").getString("address"))
+        assertEquals(8443, bridgeInbound.getJSONObject("settings").getInt("port"))
+
+        validateWithLocalXrayBinaryIfPresent(rawConfig, "PLAIN_HTTP_VLESS_WS")
+
+        // Also verify TCP headerType=http + fingerprint=none
+        val tcpHttpProfile = profile.copy(
+            transport = TransportProtocol.TCP,
+            headerType = "http",
+            tls = TlsMode.None,
+            fingerprint = "none"
+        )
+        val tcpHttpCfg = XrayConfigBuilder.build(tcpHttpProfile, AppSettings())
+        validateWithLocalXrayBinaryIfPresent(tcpHttpCfg, "PLAIN_TCP_HEADER_HTTP")
+    }
+
+    @Test
+    fun appUpdater_comparesVersionsAndSelectsBestAbiApk() {
+        assertTrue(AppUpdater.isRemoteNewer("1.0.1", "v1.0.2"))
+        assertTrue(AppUpdater.isRemoteNewer("1.0.2", "v1.1.0"))
+        assertFalse(AppUpdater.isRemoteNewer("1.0.2", "v1.0.2"))
+        assertFalse(AppUpdater.isRemoteNewer("1.0.2", "v1.0.1"))
+
+        val assets = listOf(
+            ReleaseAssetItem("NetPulseVPN-android-arm64-v8a.apk", "https://example.com/arm64.apk", 31_000_000L),
+            ReleaseAssetItem("NetPulseVPN-android-armeabi-v7a.apk", "https://example.com/v7a.apk", 32_000_000L),
+            ReleaseAssetItem("NetPulseVPN-android-universal.apk", "https://example.com/uni.apk", 71_000_000L)
+        )
+        assertEquals(
+            "NetPulseVPN-android-arm64-v8a.apk",
+            AppUpdater.selectBestApkAsset(assets, listOf("arm64-v8a", "armeabi-v7a"))?.name
+        )
+        assertEquals(
+            "NetPulseVPN-android-universal.apk",
+            AppUpdater.selectBestApkAsset(assets, listOf("x86_64"))?.name
+        )
     }
 
     @Test

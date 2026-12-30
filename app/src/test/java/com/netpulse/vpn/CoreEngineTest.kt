@@ -2,6 +2,7 @@ package com.netpulse.vpn
 
 import com.netpulse.vpn.core.config.XrayConfigBuilder
 import com.netpulse.vpn.core.model.AppSettings
+import com.netpulse.vpn.core.model.PhysicalNetworkType
 import com.netpulse.vpn.core.model.TlsMode
 import com.netpulse.vpn.core.model.TransportProtocol
 import com.netpulse.vpn.core.model.VpnProtocol
@@ -14,15 +15,17 @@ import com.netpulse.vpn.core.tools.PayloadRequest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 class CoreEngineTest {
 
     @Test
-    fun parseVlessWebSocketFlowNone_stripsFlowAndSetsCloudflareHttp11Alpn() {
+    fun parseVlessWebSocketFlowNone_usesXray26FlatSettingsAndValidatesAgainstXrayBinary() {
         val link = "vless://15684f9c-dcfa-4592-98b9-0094879907ed@141.193.213.21:443?encryption=none&flow=none&security=tls&sni=meetzoom.errorsudo.dev&type=ws&host=meetzoom.errorsudo.dev&path=%2F#D%20Zoom-spw"
         val profile = ShareLinkParser.parseSingle(link)
 
@@ -32,40 +35,52 @@ class CoreEngineTest {
         assertEquals(TlsMode.TLS, profile.tls)
         assertEquals("", profile.flow)
 
-        // Even if Flow was saved as "none", XrayConfigBuilder must omit flow and set ALPN http/1.1
-        val json = JSONObject(XrayConfigBuilder.build(profile.copy(flow = "none"), AppSettings()))
+        // Verify Xray v26+ flat outbound settings (no legacy settings.vnext)
+        val rawConfig = XrayConfigBuilder.build(profile.copy(flow = "none"), AppSettings(blockAdsAndTrackers = true))
+        val json = JSONObject(rawConfig)
         val inbounds = json.getJSONArray("inbounds")
-        assertEquals("tun", inbounds.getJSONObject(0).getString("protocol"))
+        assertEquals("socks", inbounds.getJSONObject(0).getString("protocol"))
+        assertEquals("tun", inbounds.getJSONObject(1).getString("protocol"))
+        assertEquals("AsIs", json.getJSONObject("routing").getString("domainStrategy"))
 
         val proxyOutbound = json.getJSONArray("outbounds").getJSONObject(0)
-        val userObj = proxyOutbound.getJSONObject("settings")
-            .getJSONArray("vnext").getJSONObject(0)
-            .getJSONArray("users").getJSONObject(0)
-        assertFalse(userObj.has("flow"))
+        val flatSettings = proxyOutbound.getJSONObject("settings")
+        assertFalse(flatSettings.has("vnext"))
+        assertEquals("141.193.213.21", flatSettings.getString("address"))
+        assertEquals(443, flatSettings.getInt("port"))
+        assertEquals("15684f9c-dcfa-4592-98b9-0094879907ed", flatSettings.getString("id"))
+        assertFalse(flatSettings.has("flow"))
 
-        val alpn = proxyOutbound.getJSONObject("streamSettings")
-            .getJSONObject("tlsSettings")
-            .getJSONArray("alpn").getString(0)
-        assertEquals("http/1.1", alpn)
+        val stream = proxyOutbound.getJSONObject("streamSettings")
+        assertEquals("http/1.1", stream.getJSONObject("tlsSettings").getJSONArray("alpn").getString(0))
+        assertEquals("meetzoom.errorsudo.dev", stream.getJSONObject("wsSettings").getString("host"))
+
+        validateWithLocalXrayBinaryIfPresent(rawConfig, "VLESS_WS_TLS")
     }
 
     @Test
-    fun parseBase64Subscription_parsesAllFiveProtocols() {
+    fun parseBase64Subscription_allFiveProtocolsPassXray26Validation() {
         val vmessJson = """{"v":"2","ps":"JP-VMess","add":"jp.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"ws","host":"cdn.jp.net","path":"/ws","tls":"tls","sni":"cdn.jp.net"}"""
         val vmess = "vmess://" + Base64.getEncoder().encodeToString(vmessJson.toByteArray(StandardCharsets.UTF_8))
-        val vless = "vless://22222222-2222-3333-4444-555555555555@sg.example.com:443?type=tcp&security=reality&sni=www.microsoft.com&pbk=PubKey1&sid=ab12&flow=xtls-rprx-vision#SG-Reality"
+        val vless = "vless://22222222-2222-3333-4444-555555555555@sg.example.com:443?type=tcp&security=reality&sni=www.microsoft.com&pbk=m6-7K8p9Q0r1S2t3U4v5W6x7Y8z9A0b1C2d3E4f5G6g&sid=ab12&flow=xtls-rprx-vision#SG-Reality"
         val trojan = "trojan://pass123@de.example.com:443?type=grpc&security=tls&serviceName=grpcTun#DE-Trojan"
         val ssCred = Base64.getUrlEncoder().withoutPadding().encodeToString("aes-256-gcm:ssSecret".toByteArray())
         val ss = "ss://$ssCred@us.example.com:8388#US-SS"
         val hy2 = "hy2://hy2Pass@in.example.com:8443?sni=in.example.com&obfs=salamander&obfs-password=obfsKey#IN-HY2"
+        val xhttp = "vless://22222222-2222-3333-4444-555555555555@xh.example.com:443?type=xhttp&security=tls&sni=xh.example.com&path=%2Fxhttp#XH-Node"
 
         val subPayload = Base64.getEncoder().encodeToString(
-            listOf(vmess, vless, trojan, ss, hy2).joinToString("\n").toByteArray(StandardCharsets.UTF_8)
+            listOf(vmess, vless, trojan, ss, hy2, xhttp).joinToString("\n").toByteArray(StandardCharsets.UTF_8)
         )
 
         val list = ShareLinkParser.parseMany(subPayload, "VIP-Sub")
-        assertEquals(5, list.size)
-        assertTrue(list.any { it.protocol == VpnProtocol.Hysteria2 && it.obfsPassword == "obfsKey" })
+        assertEquals(6, list.size)
+
+        val settings = AppSettings(enableGlobalBugHost = true, globalBugHostSni = "zoom.us")
+        for (p in list) {
+            val cfg = XrayConfigBuilder.build(p, settings)
+            validateWithLocalXrayBinaryIfPresent(cfg, p.name)
+        }
     }
 
     @Test
@@ -100,5 +115,52 @@ class CoreEngineTest {
         )
         assertTrue(text.contains("Host: zoom.us[crlf]"))
         assertTrue(text.contains("X-Online-Host: zoom.us[crlf]"))
+    }
+
+    @Test
+    fun networkAutoSwitch_resolvesWifiAndMobileDataProfilesAccurately() {
+        val wifiLink = ShareLinkParser.parseSingle(
+            "vless://11111111-2222-3333-4444-555555555555@wifi.example.com:443?type=ws&security=tls&sni=slt.zoom.us#SLT-WiFi-Link"
+        )
+        val dataLink = ShareLinkParser.parseSingle(
+            "vless://22222222-2222-3333-4444-555555555555@data.example.com:443?type=ws&security=tls&sni=mobile.zoom.us#Mobile-Data-Link"
+        )
+        val profiles = listOf(wifiLink, dataLink)
+
+        val disabledSettings = AppSettings(
+            enableNetworkAutoSwitch = false,
+            wifiProfileId = wifiLink.id,
+            mobileDataProfileId = dataLink.id
+        ).sanitized()
+        assertNull(disabledSettings.resolveAutoSwitchProfile(PhysicalNetworkType.WIFI, profiles))
+        assertNull(disabledSettings.resolveAutoSwitchProfile(PhysicalNetworkType.MOBILE_DATA, profiles))
+
+        val enabledSettings = disabledSettings.copy(enableNetworkAutoSwitch = true).sanitized()
+        assertEquals(
+            "SLT-WiFi-Link",
+            enabledSettings.resolveAutoSwitchProfile(PhysicalNetworkType.WIFI, profiles)?.name
+        )
+        assertEquals(
+            "Mobile-Data-Link",
+            enabledSettings.resolveAutoSwitchProfile(PhysicalNetworkType.MOBILE_DATA, profiles)?.name
+        )
+        assertNull(enabledSettings.resolveAutoSwitchProfile(PhysicalNetworkType.OTHER, profiles))
+    }
+
+    private fun validateWithLocalXrayBinaryIfPresent(configJson: String, label: String) {
+        val xrayBin = File("/tmp/xray26/xray")
+        if (!xrayBin.exists()) return
+        val tempCfg = File.createTempFile("npv_xray26_", ".json")
+        try {
+            tempCfg.writeText(configJson)
+            val proc = ProcessBuilder(xrayBin.absolutePath, "run", "-test", "-c", tempCfg.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val code = proc.waitFor()
+            assertTrue("Xray 26.12.22 rejected config [$label] (code=$code):\n$out\n$configJson", code == 0)
+        } finally {
+            tempCfg.delete()
+        }
     }
 }

@@ -6,6 +6,7 @@ import com.netpulse.vpn.core.model.PhysicalNetworkType
 import com.netpulse.vpn.core.model.TlsMode
 import com.netpulse.vpn.core.model.TransportProtocol
 import com.netpulse.vpn.core.model.VpnProtocol
+import com.netpulse.vpn.core.network.OutboundDomainResolver
 import com.netpulse.vpn.core.parser.ShareLinkParser
 import com.netpulse.vpn.core.security.LockedConfigCrypto
 import com.netpulse.vpn.core.security.LockedConfigOptions
@@ -20,6 +21,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -61,16 +64,86 @@ class CoreEngineTest {
     }
 
     @Test
+    fun domainBasedServerWithAllowInsecure_populatesDnsHostsPrivateDnsAndCertPinWithoutCrash() {
+        val link = "vless://15684f9c-dcfa-4592-98b9-0094879907ed@news.zoom.us:443?encryption=none&security=tls&allowInsecure=1&sni=meetzoom.errorsudo.dev&type=ws&host=meetzoom.errorsudo.dev&path=%2F#D%20Zoom-spw"
+        val profile = ShareLinkParser.parseSingle(link)
+        assertTrue(profile.allowInsecure)
+
+        val fakeSha256 = "70a0b222450ab45590b8fad3a9e24e7aa54435392e64506d6883606c2babb284"
+        val rawConfig = XrayConfigBuilder.build(
+            profile = profile,
+            settings = AppSettings(),
+            preResolvedIps = listOf("170.114.52.2"),
+            pinnedCertSha256 = fakeSha256
+        )
+        val json = JSONObject(rawConfig)
+
+        // Verify dns.hosts maps server domain + Android Private DNS providers
+        val dns = json.getJSONObject("dns")
+        assertEquals("dns-module", dns.getString("tag"))
+        val hosts = dns.getJSONObject("hosts")
+        assertEquals("170.114.52.2", hosts.getJSONArray("news.zoom.us").getString(0))
+        assertTrue(hosts.has("dns.adguard.com"))
+        assertTrue(hosts.has("dns.google"))
+        assertTrue(hosts.has("one.one.one.one"))
+
+        // Verify proxy outbound has sockopt UseIP, pinnedPeerCertSha256, and NO removed allowInsecure key
+        val proxyStream = json.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings")
+        assertEquals("UseIP", proxyStream.getJSONObject("sockopt").getString("domainStrategy"))
+        val tlsSettings = proxyStream.getJSONObject("tlsSettings")
+        assertFalse(tlsSettings.has("allowInsecure"))
+        assertEquals(fakeSha256, tlsSettings.getString("pinnedPeerCertSha256"))
+
+        // Must pass Xray 26.12.22 validation even with allowInsecure=1 on the profile!
+        validateWithLocalXrayBinaryIfPresent(rawConfig, "DOMAIN_TLS_PINNED_V26")
+    }
+
+    @Test
+    fun carrierUdpDnsFallback_encodesAndDecodesCompressedARecords() {
+        val txId = 0x4A2B
+        val query = OutboundDomainResolver.buildDnsAQueryPacket(txId, "news.zoom.us")
+        assertTrue(query.size > 20)
+
+        // Build simulated RFC-1035 compressed response containing 170.114.52.2
+        val resp = ByteArrayOutputStream().apply {
+            val dos = DataOutputStream(this)
+            dos.writeShort(txId)
+            dos.writeShort(0x8180) // Response, No error
+            dos.writeShort(1)      // QDCOUNT = 1
+            dos.writeShort(1)      // ANCOUNT = 1
+            dos.writeShort(0)
+            dos.writeShort(0)
+            // Echo question section from query (skipping 12-byte header)
+            dos.write(query, 12, query.size - 12)
+            // Answer with 0xC00C compression pointer -> Type A (1) -> Class IN (1) -> TTL 60 -> RDLENGTH 4 -> 170.114.52.2
+            dos.writeShort(0xC00C)
+            dos.writeShort(1)
+            dos.writeShort(1)
+            dos.writeInt(60)
+            dos.writeShort(4)
+            dos.write(byteArrayOf(170.toByte(), 114.toByte(), 52.toByte(), 2.toByte()))
+            dos.flush()
+        }.toByteArray()
+
+        val parsedIps = OutboundDomainResolver.parseDnsAResponsePacket(txId, resp, resp.size)
+        assertEquals(listOf("170.114.52.2"), parsedIps)
+    }
+
+    @Test
     fun plainHttpVlessAndTcpHeaderHttp_bridgesViaLoopbackAndPassesXray26Validation() {
         val plainWsLink = "vless://c92be24f-b4f6-44f9-cb6b-cac54bfd2900@meetzoom.errorsudo.dev:8443?encryption=none&security=none&type=ws&host=m.youtube.com&path=%2F#A260-atpk5cov"
         val profile = ShareLinkParser.parseSingle(plainWsLink)
         assertEquals(TlsMode.None, profile.tls)
         assertEquals("m.youtube.com", profile.hostHeader)
 
-        val rawConfig = XrayConfigBuilder.build(profile, AppSettings())
+        val rawConfig = XrayConfigBuilder.build(
+            profile = profile,
+            settings = AppSettings(),
+            preResolvedIps = listOf("104.21.10.55")
+        )
         val json = JSONObject(rawConfig)
 
-        // Verify proxy outbound points to 127.0.0.1 loopback bridge and dokodemo-door points to real server
+        // Verify proxy outbound points to 127.0.0.1 loopback bridge and dokodemo-door points directly to pre-resolved IP
         val proxyOutbound = json.getJSONArray("outbounds").getJSONObject(0)
         assertEquals("127.0.0.1", proxyOutbound.getJSONObject("settings").getString("address"))
         assertEquals("m.youtube.com", proxyOutbound.getJSONObject("streamSettings").getJSONObject("wsSettings").getString("host"))
@@ -79,7 +152,7 @@ class CoreEngineTest {
         val bridgeInbound = inbounds.getJSONObject(inbounds.length() - 1)
         assertEquals("plain-bridge-in", bridgeInbound.getString("tag"))
         assertEquals("dokodemo-door", bridgeInbound.getString("protocol"))
-        assertEquals("meetzoom.errorsudo.dev", bridgeInbound.getJSONObject("settings").getString("address"))
+        assertEquals("104.21.10.55", bridgeInbound.getJSONObject("settings").getString("address"))
         assertEquals(8443, bridgeInbound.getJSONObject("settings").getInt("port"))
 
         validateWithLocalXrayBinaryIfPresent(rawConfig, "PLAIN_HTTP_VLESS_WS")

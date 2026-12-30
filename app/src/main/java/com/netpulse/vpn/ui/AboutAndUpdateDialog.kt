@@ -25,10 +25,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -482,7 +482,7 @@ private fun AboutLinkButton(
                     Text(subtitle, fontSize = 10.5.sp, color = TextSecondary)
                 }
             }
-            Icon(Icons.Default.OpenInNew, contentDescription = null, tint = AccentSky, modifier = Modifier.size(15.dp))
+            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = AccentSky, modifier = Modifier.size(15.dp))
         }
     }
 }

@@ -16,7 +16,8 @@ enum class TransportProtocol {
     TCP,
     WebSocket,
     gRPC,
-    HTTPUpgrade
+    HTTPUpgrade,
+    XHTTP
 }
 
 enum class TlsMode {
@@ -37,6 +38,12 @@ enum class SplitTunnelMode {
     ALL_APPS,
     BYPASS_SELECTED,
     ONLY_SELECTED
+}
+
+enum class PhysicalNetworkType(val label: String) {
+    WIFI("Wi-Fi"),
+    MOBILE_DATA("Mobile Data"),
+    OTHER("Offline")
 }
 
 data class VpnProfile(
@@ -153,6 +160,38 @@ data class VpnProfile(
             else -> serverAddress.trim()
         }
     }
+
+    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS")
+    fun sanitized(): VpnProfile = copy(
+        id = (id ?: "").ifBlank { UUID.randomUUID().toString().replace("-", "") },
+        name = (name ?: "").ifBlank { "Server" },
+        group = (group ?: "").ifBlank { "Manual" },
+        protocol = protocol ?: VpnProtocol.VLESS,
+        serverAddress = serverAddress ?: "",
+        serverPort = if (serverPort <= 0) 443 else serverPort,
+        uuid = uuid ?: "",
+        password = password ?: "",
+        method = (method ?: "").ifBlank { "aes-256-gcm" },
+        flow = flow ?: "",
+        transport = transport ?: TransportProtocol.TCP,
+        path = (path ?: "").ifBlank { "/" },
+        hostHeader = hostHeader ?: "",
+        serviceName = serviceName ?: "",
+        customHeaders = customHeaders ?: emptyMap(),
+        httpPayload = httpPayload ?: "",
+        tls = tls ?: TlsMode.TLS,
+        sni = sni ?: "",
+        bugHostOverride = bugHostOverride ?: "",
+        fingerprint = (fingerprint ?: "").ifBlank { "chrome" },
+        alpn = alpn ?: "",
+        realityPublicKey = realityPublicKey ?: "",
+        realityShortId = realityShortId ?: "",
+        obfsType = obfsType ?: "",
+        obfsPassword = obfsPassword ?: "",
+        lockedAuthor = lockedAuthor ?: "",
+        lockedNote = lockedNote ?: "",
+        hardwareIdLock = hardwareIdLock ?: ""
+    )
 }
 
 data class SubscriptionSource(
@@ -170,6 +209,9 @@ data class AppSettings(
     val autoConnectOnBoot: Boolean = false,
     val enableSmartFailover: Boolean = true,
     val failoverIntervalSec: Int = 12,
+    val enableNetworkAutoSwitch: Boolean = false,
+    val wifiProfileId: String? = null,
+    val mobileDataProfileId: String? = null,
     val allowLanHotspotSharing: Boolean = false,
     val localProxyPort: Int = 10808,
     val enableGlobalBugHost: Boolean = false,
@@ -184,7 +226,34 @@ data class AppSettings(
     val autoDisconnectOnQuota: Boolean = false,
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.ALL_APPS,
     val selectedApps: Set<String> = emptySet()
-)
+) {
+    fun resolveAutoSwitchProfile(
+        networkType: PhysicalNetworkType,
+        profiles: List<VpnProfile>
+    ): VpnProfile? {
+        if (!enableNetworkAutoSwitch || profiles.isEmpty()) return null
+        val targetId = when (networkType) {
+            PhysicalNetworkType.WIFI -> wifiProfileId
+            PhysicalNetworkType.MOBILE_DATA -> mobileDataProfileId
+            PhysicalNetworkType.OTHER -> null
+        }?.takeIf { it.isNotBlank() } ?: return null
+        return profiles.firstOrNull { it.id == targetId }
+    }
+
+    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS")
+    fun sanitized(): AppSettings = copy(
+        failoverIntervalSec = if (failoverIntervalSec < 5) 12 else failoverIntervalSec,
+        wifiProfileId = wifiProfileId?.takeIf { it.isNotBlank() },
+        mobileDataProfileId = mobileDataProfileId?.takeIf { it.isNotBlank() },
+        localProxyPort = if (localProxyPort !in 1025..65534) 10808 else localProxyPort,
+        globalBugHostSni = globalBugHostSni ?: "",
+        primaryDns = (primaryDns ?: "").ifBlank { "1.1.1.1" },
+        secondaryDns = (secondaryDns ?: "").ifBlank { "8.8.8.8" },
+        quotaWarningPercent = if (quotaWarningPercent !in 50..99) 80 else quotaWarningPercent,
+        splitTunnelMode = splitTunnelMode ?: SplitTunnelMode.ALL_APPS,
+        selectedApps = selectedApps ?: emptySet()
+    )
+}
 
 data class DailyUsageEntry(
     val dateKey: String,

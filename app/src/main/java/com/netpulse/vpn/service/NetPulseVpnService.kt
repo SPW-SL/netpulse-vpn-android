@@ -32,6 +32,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
@@ -64,6 +66,7 @@ class NetPulseVpnService : VpnService() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val tunnelMutex = Mutex()
     private lateinit var storage: AppStorage
     private var tunPfd: ParcelFileDescriptor? = null
     private var coreController: CoreController? = null
@@ -71,40 +74,81 @@ class NetPulseVpnService : VpnService() {
     private var failoverJob: Job? = null
     private var activeProfile: VpnProfile? = null
 
+    private val autoSwitchListener = NetworkAutoSwitchManager.ActiveTunnelSwitchListener { transport, underlyingNet, autoSelectedProfile ->
+        if (tunPfd != null) {
+            runCatching { setUnderlyingNetworks(underlyingNet?.let { arrayOf(it) }) }
+        }
+        if (autoSelectedProfile != null) {
+            serviceScope.launch {
+                tunnelMutex.withLock {
+                    val current = activeProfile
+                    if (current != null && current.id != autoSelectedProfile.id) {
+                        TunnelRuntimeBus.updateState(ConnectionState.RECONNECTING, autoSelectedProfile.name)
+                        TunnelRuntimeBus.appendLog(
+                            "[INFO] ${transport.label} active — auto-switching tunnel to '${autoSelectedProfile.name}'..."
+                        )
+                        postAlertNotification(
+                            "Auto-Switched (${transport.label})",
+                            "Connected V2Ray link switched to ${autoSelectedProfile.name}"
+                        )
+                        startSelectedProfileLocked(autoSelectedProfile)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         storage = AppStorage(applicationContext)
+        NetPulseApp.ensureCoreInitialized(applicationContext)
+        NetworkAutoSwitchManager.startWatching(applicationContext)
+        NetworkAutoSwitchManager.registerTunnelListener(autoSwitchListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             TunnelRuntimeBus.appendLog("[INFO] Disconnecting VPN tunnel...")
-            teardownTunnel()
-            stopSelf()
+            serviceScope.launch {
+                tunnelMutex.withLock {
+                    teardownTunnelLocked()
+                    stopSelf()
+                }
+            }
             return START_NOT_STICKY
         }
 
         promoteToForeground("Connecting...", UsageSnapshot())
         serviceScope.launch {
-            startSelectedProfileInternal()
+            tunnelMutex.withLock {
+                startSelectedProfileLocked()
+            }
         }
         return START_STICKY
     }
 
     override fun onRevoke() {
         TunnelRuntimeBus.appendLog("[WARN] Android VPN permission revoked by system.")
-        teardownTunnel()
+        activeProfile = null
+        teardownCoreAndInterfaceSync()
+        TunnelRuntimeBus.updateState(ConnectionState.DISCONNECTED)
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        teardownTunnel()
+        NetworkAutoSwitchManager.unregisterTunnelListener(autoSwitchListener)
+        activeProfile = null
+        teardownCoreAndInterfaceSync()
+        storage.flushUsageDb()
+        if (TunnelRuntimeBus.connectionState.value != ConnectionState.ERROR) {
+            TunnelRuntimeBus.updateState(ConnectionState.DISCONNECTED)
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun startSelectedProfileInternal(overrideProfile: VpnProfile? = null) {
+    private fun startSelectedProfileLocked(overrideProfile: VpnProfile? = null) {
         val state = storage.loadState()
         val settings = state.settings
         val profile = overrideProfile
@@ -112,23 +156,38 @@ class NetPulseVpnService : VpnService() {
             ?: state.profiles.firstOrNull()
 
         if (profile == null) {
-            TunnelRuntimeBus.appendLog("[ERROR] No server profile available to connect.")
+            val msg = "No VPN profile selected. Paste or add a server link first."
+            TunnelRuntimeBus.appendLog("[ERROR] $msg")
+            TunnelRuntimeBus.reportError(msg)
             TunnelRuntimeBus.updateState(ConnectionState.ERROR)
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
 
-        teardownCoreAndInterfaceOnly()
+        if (prepare(this) != null) {
+            val msg = "Android VPN permission has not been granted yet. Open NetPulse VPN and tap Connect."
+            TunnelRuntimeBus.appendLog("[ERROR] $msg")
+            TunnelRuntimeBus.reportError(msg)
+            TunnelRuntimeBus.updateState(ConnectionState.ERROR, profile.name)
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        teardownCoreAndInterfaceSync()
         activeProfile = profile
+        TunnelRuntimeBus.clearError()
         TunnelRuntimeBus.updateState(ConnectionState.CONNECTING, profile.name)
         TunnelRuntimeBus.appendLog("[INFO] Starting tunnel '${profile.name}' (${profile.transportSummary})...")
 
         try {
+            NetPulseApp.ensureCoreInitialized(applicationContext)
+
             val establishedPfd = establishVpnTun(profile, settings)
-                ?: error("Failed to establish Android VpnService TUN interface.")
+                ?: error("Android VpnService.Builder.establish() returned null. Check if another VPN app is locked as Always-On VPN.")
             tunPfd = establishedPfd
 
-            Libv2ray.initCoreEnv(filesDir.absolutePath, "")
             val configJson = XrayConfigBuilder.build(profile, settings, includeTunInbound = true, vpnMtu = 1500)
 
             val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -150,26 +209,31 @@ class NetPulseVpnService : VpnService() {
             coreController = controller
             storage.resetSessionCounters()
             TunnelRuntimeBus.updateState(ConnectionState.CONNECTED, profile.name)
-            TunnelRuntimeBus.appendLog("[INFO] Connected to '${profile.name}'.")
+            TunnelRuntimeBus.appendLog("[INFO] Tunnel active -> '${profile.name}'.")
             promoteToForeground(profile.name, storage.getCurrentSnapshot(settings))
 
             startTelemetryLoop(profile)
             if (settings.enableSmartFailover) {
                 startSmartFailoverLoop()
             }
-        } catch (e: Exception) {
-            TunnelRuntimeBus.appendLog("[ERROR] Connection failed: ${e.message}")
-            teardownCoreAndInterfaceOnly()
+        } catch (t: Throwable) {
+            activeProfile = null
+            val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            TunnelRuntimeBus.appendLog("[ERROR] Connection failed: $errMsg")
+            TunnelRuntimeBus.reportError(errMsg)
+            teardownCoreAndInterfaceSync()
             TunnelRuntimeBus.updateState(ConnectionState.ERROR, profile.name)
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
     private fun establishVpnTun(profile: VpnProfile, settings: AppSettings): ParcelFileDescriptor? {
+        // Use 26.26.26.1/30 (same non-CGNAT private range used by v2rayNG) to avoid 10.x.x.x mobile carrier CGNAT collisions
         val builder = Builder()
             .setSession("NetPulse — ${profile.name}")
             .setMtu(1500)
-            .addAddress("10.10.14.1", 30)
+            .addAddress("26.26.26.1", 30)
             .addRoute("0.0.0.0", 0)
 
         val dns1 = settings.primaryDns.trim().ifBlank { "1.1.1.1" }
@@ -181,7 +245,11 @@ class NetPulseVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        // Per-App Split Tunneling + Always exclude own package to prevent routing loops
+        NetworkAutoSwitchManager.getCurrentUnderlyingNetwork()?.let { net ->
+            runCatching { builder.setUnderlyingNetworks(arrayOf(net)) }
+        }
+
+        // Per-App Split Tunneling + Always exclude own package so Xray sockets exit directly via physical NIC
         when (settings.splitTunnelMode) {
             SplitTunnelMode.ALL_APPS -> {
                 runCatching { builder.addDisallowedApplication(packageName) }
@@ -226,13 +294,15 @@ class NetPulseVpnService : VpnService() {
                 delay(1000L)
                 val settings = storage.loadState().settings
                 val statsLine = runCatching { coreController?.queryAllOutboundTrafficStats().orEmpty() }.getOrDefault("")
-                var downDelta = 0L
-                var upDelta = 0L
+                val downDelta: Long
+                val upDelta: Long
 
                 if (statsLine.isNotBlank()) {
                     val (d, u) = parseXrayTrafficStats(statsLine)
                     downDelta = d
                     upDelta = u
+                    prevOsRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+                    prevOsTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
                 } else {
                     val curRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
                     val curTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
@@ -277,7 +347,7 @@ class NetPulseVpnService : VpnService() {
                 val state = storage.loadState()
                 val intervalMs = (state.settings.failoverIntervalSec.coerceIn(8, 120)) * 1000L
                 delay(intervalMs)
-                if (!state.settings.enableSmartFailover) continue
+                if (!state.settings.enableSmartFailover || state.profiles.size <= 1) continue
 
                 val delayMs = runCatching {
                     coreController?.measureDelay("https://cp.cloudflare.com/generate_204") ?: -1L
@@ -289,8 +359,8 @@ class NetPulseVpnService : VpnService() {
                 }
 
                 failures++
-                TunnelRuntimeBus.appendLog("[WARN] Failover health check failed ($failures/2).")
-                if (failures >= 2 && state.profiles.size > 1) {
+                TunnelRuntimeBus.appendLog("[WARN] Failover health check failed ($failures/3).")
+                if (failures >= 3) {
                     TunnelRuntimeBus.updateState(ConnectionState.RECONNECTING, activeProfile?.name.orEmpty())
                     val globalBug = if (state.settings.enableGlobalBugHost) state.settings.globalBugHostSni else null
                     val pinged = NetworkDiagnostics.pingAllProfiles(state.profiles, globalBug)
@@ -306,8 +376,11 @@ class NetPulseVpnService : VpnService() {
                                 settings = state.settings.copy(selectedProfileId = backup.id)
                             )
                         )
+                        TunnelRuntimeBus.notifyPersistedStateChanged()
                         postAlertNotification("Smart Failover Switched", "Connected to backup server: ${backup.name}")
-                        startSelectedProfileInternal(backup)
+                        tunnelMutex.withLock {
+                            startSelectedProfileLocked(backup)
+                        }
                         break
                     }
                 }
@@ -385,21 +458,20 @@ class NetPulseVpnService : VpnService() {
         nm.notify(NOTIF_ID_ALERT, notif)
     }
 
-    private fun teardownCoreAndInterfaceOnly() {
+    private fun teardownCoreAndInterfaceSync() {
         telemetryJob?.cancel()
         failoverJob?.cancel()
         runCatching {
-            if (coreController?.isRunning == true) {
-                coreController?.stopLoop()
-            }
+            coreController?.stopLoop()
         }
         coreController = null
         runCatching { tunPfd?.close() }
         tunPfd = null
     }
 
-    private fun teardownTunnel() {
-        teardownCoreAndInterfaceOnly()
+    private fun teardownTunnelLocked() {
+        activeProfile = null
+        teardownCoreAndInterfaceSync()
         storage.flushUsageDb()
         TunnelRuntimeBus.updateState(ConnectionState.DISCONNECTED)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

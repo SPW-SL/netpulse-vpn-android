@@ -6,6 +6,7 @@ import com.google.gson.GsonBuilder
 import com.netpulse.vpn.core.model.AppSettings
 import com.netpulse.vpn.core.model.ConnectionState
 import com.netpulse.vpn.core.model.DailyUsageEntry
+import com.netpulse.vpn.core.model.PhysicalNetworkType
 import com.netpulse.vpn.core.model.SpeedSample
 import com.netpulse.vpn.core.model.SubscriptionSource
 import com.netpulse.vpn.core.model.UsageSnapshot
@@ -13,6 +14,7 @@ import com.netpulse.vpn.core.model.VpnProfile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -50,14 +52,42 @@ object TunnelRuntimeBus {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
+    private val _lastErrorMessage = MutableStateFlow<String?>(null)
+    val lastErrorMessage: StateFlow<String?> = _lastErrorMessage.asStateFlow()
+
+    private val _physicalNetwork = MutableStateFlow(PhysicalNetworkType.OTHER)
+    val physicalNetwork: StateFlow<PhysicalNetworkType> = _physicalNetwork.asStateFlow()
+
+    private val _stateVersion = MutableStateFlow(0L)
+    val stateVersion: StateFlow<Long> = _stateVersion.asStateFlow()
+
+    fun updatePhysicalNetwork(networkType: PhysicalNetworkType) {
+        _physicalNetwork.value = networkType
+    }
+
+    fun notifyPersistedStateChanged() {
+        _stateVersion.update { it + 1L }
+    }
+
     fun updateState(state: ConnectionState, profileName: String = _activeProfileName.value) {
         _connectionState.value = state
         _activeProfileName.value = profileName
-        if (state == ConnectionState.CONNECTED && _connectedSinceMs.value == 0L) {
-            _connectedSinceMs.value = System.currentTimeMillis()
+        if (state == ConnectionState.CONNECTED) {
+            _lastErrorMessage.value = null
+            if (_connectedSinceMs.value == 0L) {
+                _connectedSinceMs.value = System.currentTimeMillis()
+            }
         } else if (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) {
             _connectedSinceMs.value = 0L
         }
+    }
+
+    fun reportError(errorText: String) {
+        _lastErrorMessage.value = errorText
+    }
+
+    fun clearError() {
+        _lastErrorMessage.value = null
     }
 
     fun pushTelemetry(snapshot: UsageSnapshot, history: List<SpeedSample>) {
@@ -100,10 +130,16 @@ class AppStorage(context: Context) {
     private var monthlyWarnFired = false
     private var quotaCutoffFired = false
 
+    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS")
     fun loadState(): PersistedAppState = synchronized(lock) {
         runCatching {
             if (stateFile.exists()) {
-                gson.fromJson(stateFile.readText(), PersistedAppState::class.java) ?: PersistedAppState()
+                val raw = gson.fromJson(stateFile.readText(), PersistedAppState::class.java) ?: PersistedAppState()
+                PersistedAppState(
+                    settings = (raw.settings ?: AppSettings()).sanitized(),
+                    profiles = (raw.profiles ?: emptyList()).map { it.sanitized() },
+                    subscriptions = raw.subscriptions ?: emptyList()
+                )
             } else {
                 PersistedAppState()
             }

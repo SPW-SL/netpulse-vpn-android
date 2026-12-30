@@ -22,6 +22,7 @@ import com.netpulse.vpn.core.model.SplitTunnelMode
 import com.netpulse.vpn.core.model.UsageSnapshot
 import com.netpulse.vpn.core.model.VpnProfile
 import com.netpulse.vpn.core.network.NetworkDiagnostics
+import com.netpulse.vpn.core.network.OutboundDomainResolver
 import com.netpulse.vpn.core.storage.AppStorage
 import com.netpulse.vpn.core.storage.TunnelRuntimeBus
 import kotlinx.coroutines.CoroutineScope
@@ -74,10 +75,7 @@ class NetPulseVpnService : VpnService() {
     private var failoverJob: Job? = null
     private var activeProfile: VpnProfile? = null
 
-    private val autoSwitchListener = NetworkAutoSwitchManager.ActiveTunnelSwitchListener { transport, underlyingNet, autoSelectedProfile ->
-        if (tunPfd != null) {
-            runCatching { setUnderlyingNetworks(underlyingNet?.let { arrayOf(it) }) }
-        }
+    private val autoSwitchListener = NetworkAutoSwitchManager.ActiveTunnelSwitchListener { transport, _, autoSelectedProfile ->
         if (autoSelectedProfile != null) {
             serviceScope.launch {
                 tunnelMutex.withLock {
@@ -184,11 +182,27 @@ class NetPulseVpnService : VpnService() {
         try {
             NetPulseApp.ensureCoreInitialized(applicationContext)
 
+            // Pre-resolve server domain on physical carrier/Wi-Fi network BEFORE establishing TUN
+            // (works with Phone Private DNS both ON and OFF, and avoids Android's missing /etc/resolv.conf in Go)
+            val globalBug = if (settings.enableGlobalBugHost) settings.globalBugHostSni else null
+            val preConnect = OutboundDomainResolver.prepareForProfile(
+                context = applicationContext,
+                profile = profile,
+                globalBugHost = globalBug
+            )
+
+            val configJson = XrayConfigBuilder.build(
+                profile = profile,
+                settings = settings,
+                includeTunInbound = true,
+                vpnMtu = 1500,
+                preResolvedIps = preConnect.resolvedIps,
+                pinnedCertSha256 = preConnect.pinnedCertSha256
+            )
+
             val establishedPfd = establishVpnTun(profile, settings)
                 ?: error("Android VpnService.Builder.establish() returned null. Check if another VPN app is locked as Always-On VPN.")
             tunPfd = establishedPfd
-
-            val configJson = XrayConfigBuilder.build(profile, settings, includeTunInbound = true, vpnMtu = 1500)
 
             val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
                 override fun startup(): Long = 0L
@@ -212,6 +226,23 @@ class NetPulseVpnService : VpnService() {
             TunnelRuntimeBus.appendLog("[INFO] Tunnel active -> '${profile.name}'.")
             promoteToForeground(profile.name, storage.getCurrentSnapshot(settings))
 
+            // Non-blocking through-tunnel handshake probe for immediate diagnostics in Live Logs
+            serviceScope.launch {
+                delay(800L)
+                if (coreController === controller && controller.isRunning) {
+                    val delayMs = runCatching {
+                        controller.measureDelay("https://www.gstatic.com/generate_204")
+                    }.getOrDefault(-1L)
+                    if (delayMs > 0L) {
+                        TunnelRuntimeBus.appendLog("[INFO] Tunnel connectivity verified (${delayMs} ms).")
+                    } else {
+                        TunnelRuntimeBus.appendLog(
+                            "[WARN] Tunnel running, handshake probe timed out — verify Address / Host / SNI if internet does not load."
+                        )
+                    }
+                }
+            }
+
             startTelemetryLoop(profile)
             if (settings.enableSmartFailover) {
                 startSmartFailoverLoop()
@@ -229,24 +260,26 @@ class NetPulseVpnService : VpnService() {
     }
 
     private fun establishVpnTun(profile: VpnProfile, settings: AppSettings): ParcelFileDescriptor? {
-        // Use 26.26.26.1/30 (same non-CGNAT private range used by v2rayNG) to avoid 10.x.x.x mobile carrier CGNAT collisions
+        // Use 26.26.26.1/30 (same non-CGNAT private range used by v2rayNG) to avoid 10.x.x.x mobile carrier CGNAT collisions.
+        // Do NOT call builder.setUnderlyingNetworks(...) so Android tracks the system default data SIM/Wi-Fi and Private DNS cleanly.
         val builder = Builder()
             .setSession("NetPulse — ${profile.name}")
             .setMtu(1500)
             .addAddress("26.26.26.1", 30)
             .addRoute("0.0.0.0", 0)
 
-        val dns1 = settings.primaryDns.trim().ifBlank { "1.1.1.1" }
-        val dns2 = settings.secondaryDns.trim().ifBlank { "8.8.8.8" }
-        runCatching { builder.addDnsServer(dns1) }
-        runCatching { builder.addDnsServer(dns2) }
+        val candidateDns = listOf(
+            settings.primaryDns.trim(),
+            settings.secondaryDns.trim()
+        ).filter { OutboundDomainResolver.isPureIpAddress(it) && !it.contains(':') }
+
+        val tunDnsList = candidateDns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+        for (dnsIp in tunDnsList) {
+            runCatching { builder.addDnsServer(dnsIp) }
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
-        }
-
-        NetworkAutoSwitchManager.getCurrentUnderlyingNetwork()?.let { net ->
-            runCatching { builder.setUnderlyingNetworks(arrayOf(net)) }
         }
 
         // Per-App Split Tunneling + Always exclude own package so Xray sockets exit directly via physical NIC
@@ -461,10 +494,14 @@ class NetPulseVpnService : VpnService() {
     private fun teardownCoreAndInterfaceSync() {
         telemetryJob?.cancel()
         failoverJob?.cancel()
+        val hadRunningCore = coreController != null
         runCatching {
             coreController?.stopLoop()
         }
         coreController = null
+        if (hadRunningCore) {
+            runCatching { Thread.sleep(100L) }
+        }
         runCatching { tunPfd?.close() }
         tunPfd = null
     }

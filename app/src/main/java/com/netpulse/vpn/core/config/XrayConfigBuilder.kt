@@ -5,6 +5,7 @@ import com.netpulse.vpn.core.model.TlsMode
 import com.netpulse.vpn.core.model.TransportProtocol
 import com.netpulse.vpn.core.model.VpnProfile
 import com.netpulse.vpn.core.model.VpnProtocol
+import com.netpulse.vpn.core.network.OutboundDomainResolver
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
@@ -13,18 +14,31 @@ import java.net.ServerSocket
 object XrayConfigBuilder {
 
     private const val PLAIN_BRIDGE_TAG = "plain-bridge-in"
+    private const val DNS_MODULE_TAG = "dns-module"
 
     fun build(
         profile: VpnProfile,
         settings: AppSettings,
         includeTunInbound: Boolean = true,
-        vpnMtu: Int = 1500
+        vpnMtu: Int = 1500,
+        preResolvedIps: List<String> = emptyList(),
+        pinnedCertSha256: String? = null
     ): String {
         val globalBug = if (settings.enableGlobalBugHost) settings.globalBugHostSni else null
         val realServerHost = profile.effectiveServerAddress(globalBug)
         val usePlainLoopbackBridge = requiresPlaintextLoopbackBridge(profile, realServerHost)
+
+        val socksPort = if (includeTunInbound && !settings.allowLanHotspotSharing) {
+            allocateFreeLoopbackPort(
+                preferred = settings.localProxyPort.coerceIn(1025, 65534),
+                avoidPort = -1
+            )
+        } else {
+            settings.localProxyPort.coerceIn(1025, 65534)
+        }
+
         val bridgePort = if (usePlainLoopbackBridge) {
-            allocateLoopbackPort(avoidPort = settings.localProxyPort)
+            allocateFreeLoopbackPort(preferred = 10829, avoidPort = socksPort)
         } else {
             0
         }
@@ -55,16 +69,7 @@ object XrayConfigBuilder {
                 )
         )
 
-        val dns1 = settings.primaryDns.trim().ifBlank { "1.1.1.1" }
-        val dns2 = settings.secondaryDns.trim().ifBlank { "8.8.8.8" }
-        val dnsServers = JSONArray()
-        // Query DNS over TCP through the encrypted tunnel first so zero-rated SNI / Cloudflare WS servers work even when UDP is blocked
-        if (!dns1.contains("://")) {
-            dnsServers.put("tcp://$dns1")
-        }
-        dnsServers.put(dns1)
-        dnsServers.put(dns2)
-        root.put("dns", JSONObject().put("servers", dnsServers))
+        root.put("dns", buildDnsConfig(settings, realServerHost, preResolvedIps))
 
         val inbounds = JSONArray()
         if (includeTunInbound) {
@@ -73,7 +78,7 @@ object XrayConfigBuilder {
                 JSONObject()
                     .put("tag", "socks")
                     .put("listen", listenHost)
-                    .put("port", settings.localProxyPort.coerceIn(1025, 65534))
+                    .put("port", socksPort)
                     .put("protocol", "socks")
                     .put(
                         "settings",
@@ -111,9 +116,10 @@ object XrayConfigBuilder {
         }
 
         // Xray-core v26.7.11+ blocks unencrypted VLESS/Trojan directly to public hosts;
-        // bridging through a local 127.0.0.1 dokodemo-door tunnel inbound to freedom outbound
-        // preserves full compatibility with plain-HTTP zero-rated / Cloudflare WS configs.
+        // bridging via 127.0.0.1 dokodemo-door -> freedom direct outbound (using the pre-resolved IP
+        // when available so Go never hits Android's missing /etc/resolv.conf) preserves 100% compatibility.
         if (usePlainLoopbackBridge) {
+            val bridgeDest = preResolvedIps.firstOrNull() ?: realServerHost
             inbounds.put(
                 JSONObject()
                     .put("tag", PLAIN_BRIDGE_TAG)
@@ -123,7 +129,7 @@ object XrayConfigBuilder {
                     .put(
                         "settings",
                         JSONObject()
-                            .put("address", realServerHost)
+                            .put("address", bridgeDest)
                             .put("port", profile.serverPort)
                             .put("network", "tcp")
                     )
@@ -138,27 +144,117 @@ object XrayConfigBuilder {
                 "streamSettings",
                 JSONObject().put(
                     "sockopt",
-                    JSONObject().put(
-                        "happyEyeballs",
-                        JSONObject()
-                            .put("tryDelayMs", 250)
-                            .put("interleave", 2)
-                    )
+                    JSONObject()
+                        .put("domainStrategy", "UseIP")
+                        .put(
+                            "happyEyeballs",
+                            JSONObject()
+                                .put("tryDelayMs", 250)
+                                .put("interleave", 2)
+                        )
                 )
             )
 
         val targetHost = if (usePlainLoopbackBridge) "127.0.0.1" else realServerHost
         val targetPort = if (usePlainLoopbackBridge) bridgePort else profile.serverPort
+        val useResolvedIpSockopt = !usePlainLoopbackBridge &&
+            !OutboundDomainResolver.isPureIpAddress(targetHost) &&
+            preResolvedIps.isNotEmpty()
+
+        val dnsOutbound = JSONObject()
+            .put("tag", "dns-out")
+            .put("protocol", "dns")
+            .put("settings", JSONObject().put("nonIPQuery", "reject"))
 
         val outbounds = JSONArray()
-            .put(buildProxyOutbound(profile, globalBug, targetHost, targetPort))
+            .put(
+                buildProxyOutbound(
+                    profile = profile,
+                    globalBugHost = globalBug,
+                    connectHost = targetHost,
+                    connectPort = targetPort,
+                    useResolvedIpSockopt = useResolvedIpSockopt,
+                    pinnedCertSha256 = pinnedCertSha256
+                )
+            )
             .put(directOutbound)
             .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
-            .put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
+            .put(dnsOutbound)
         root.put("outbounds", outbounds)
 
         root.put("routing", buildRouting(settings, includeTunInbound, usePlainLoopbackBridge))
         return root.toString(2)
+    }
+
+    private fun buildDnsConfig(
+        settings: AppSettings,
+        realServerHost: String,
+        preResolvedIps: List<String>
+    ): JSONObject {
+        val hosts = JSONObject()
+
+        // Hardcode major Android Private DNS (DNS-over-TLS / DoH) hostnames (same technique as v2rayNG)
+        // so phones with custom Private DNS ON (AdGuard, Cloudflare, Google, Quad9, NextDNS, etc.)
+        // resolve bootstrap hostnames in 0 ms without deadlocking.
+        hosts.put("dns.google", JSONArray().put("8.8.8.8").put("8.8.4.4"))
+        hosts.put("dns64.dns.google", JSONArray().put("8.8.8.8").put("8.8.4.4"))
+        hosts.put("one.one.one.one", JSONArray().put("1.1.1.1").put("1.0.0.1"))
+        hosts.put("1dot1dot1dot1.cloudflare-dns.com", JSONArray().put("1.1.1.1").put("1.0.0.1"))
+        hosts.put(
+            "cloudflare-dns.com",
+            JSONArray().put("1.1.1.1").put("1.0.0.1").put("104.16.249.249").put("104.16.248.249")
+        )
+        hosts.put("security.cloudflare-dns.com", JSONArray().put("1.1.1.2").put("1.0.0.2"))
+        hosts.put("family.cloudflare-dns.com", JSONArray().put("1.1.1.3").put("1.0.0.3"))
+        hosts.put("dns.adguard.com", JSONArray().put("94.140.14.14").put("94.140.15.15"))
+        hosts.put("dns.adguard-dns.com", JSONArray().put("94.140.14.14").put("94.140.15.15"))
+        hosts.put("family.adguard-dns.com", JSONArray().put("94.140.14.15").put("94.140.15.16"))
+        hosts.put("unfiltered.adguard-dns.com", JSONArray().put("94.140.14.140").put("94.140.14.141"))
+        hosts.put("dns.quad9.net", JSONArray().put("9.9.9.9").put("149.112.112.112"))
+        hosts.put("dns.nextdns.io", JSONArray().put("45.90.28.0").put("45.90.30.0"))
+        hosts.put("doh.opendns.com", JSONArray().put("208.67.222.222").put("208.67.220.220"))
+        hosts.put("dns.alidns.com", JSONArray().put("223.5.5.5").put("223.6.6.6"))
+        hosts.put("dot.pub", JSONArray().put("1.12.12.12").put("120.53.53.53"))
+        hosts.put("dns.sb", JSONArray().put("185.222.222.222").put("45.11.45.11"))
+        hosts.put("googleapis.cn", "googleapis.com")
+
+        // Pre-populate the V2Ray server domain's resolved IP(s) so Xray never relies on
+        // Android's nonexistent /etc/resolv.conf (127.0.0.1:53).
+        if (realServerHost.isNotBlank() &&
+            !OutboundDomainResolver.isPureIpAddress(realServerHost) &&
+            preResolvedIps.isNotEmpty()
+        ) {
+            val ipArr = JSONArray()
+            preResolvedIps.forEach { ipArr.put(it) }
+            hosts.put(realServerHost, ipArr)
+        }
+
+        val dns1 = settings.primaryDns.trim().ifBlank { "1.1.1.1" }
+        val dns2 = settings.secondaryDns.trim().ifBlank { "8.8.8.8" }
+        val dnsServers = JSONArray()
+
+        // Prefer DoH + TCP DNS routed through "proxy" so DNS succeeds reliably over WebSocket/TLS
+        // tunnels even on V2Ray servers or Cloudflare Workers where UDP/XUDP is disabled.
+        dnsServers.put("https://1.1.1.1/dns-query")
+        if (!dns1.contains("://")) {
+            dnsServers.put("tcp://$dns1")
+        } else {
+            dnsServers.put(dns1)
+        }
+        if (!dns2.contains("://")) {
+            dnsServers.put("tcp://$dns2")
+        } else {
+            dnsServers.put(dns2)
+        }
+        if (!dns1.contains("://")) {
+            dnsServers.put(dns1)
+        }
+
+        return JSONObject()
+            .put("tag", DNS_MODULE_TAG)
+            .put("queryStrategy", "UseIPv4")
+            .put("hosts", hosts)
+            .put("servers", dnsServers)
     }
 
     private fun requiresPlaintextLoopbackBridge(profile: VpnProfile, serverHost: String): Boolean {
@@ -179,9 +275,10 @@ object XrayConfigBuilder {
         }
     }
 
-    private fun allocateLoopbackPort(avoidPort: Int): Int {
-        for (candidate in 10819..10849) {
-            if (candidate == avoidPort) continue
+    private fun allocateFreeLoopbackPort(preferred: Int, avoidPort: Int): Int {
+        for (offset in 0..30) {
+            val candidate = preferred + offset
+            if (candidate == avoidPort || candidate !in 1025..65534) continue
             val free = runCatching {
                 ServerSocket(candidate, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
             }.getOrNull()
@@ -189,7 +286,7 @@ object XrayConfigBuilder {
         }
         return runCatching {
             ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
-        }.getOrDefault(10819)
+        }.getOrDefault(preferred)
     }
 
     fun normalizeVlessFlow(flow: String?, transport: TransportProtocol, tls: TlsMode): String {
@@ -215,7 +312,9 @@ object XrayConfigBuilder {
         profile: VpnProfile,
         globalBugHost: String?,
         connectHost: String,
-        connectPort: Int
+        connectPort: Int,
+        useResolvedIpSockopt: Boolean,
+        pinnedCertSha256: String?
     ): JSONObject {
         val sni = profile.effectiveSni(globalBugHost)
         val hostHeader = profile.effectiveHostHeader(globalBugHost)
@@ -288,16 +387,40 @@ object XrayConfigBuilder {
             }
         }
 
-        outbound.put("streamSettings", buildStreamSettings(profile, sni, hostHeader))
+        val stream = buildStreamSettings(profile, sni, hostHeader, pinnedCertSha256)
+        if (useResolvedIpSockopt) {
+            stream.put(
+                "sockopt",
+                JSONObject()
+                    .put("domainStrategy", "UseIP")
+                    .put(
+                        "happyEyeballs",
+                        JSONObject()
+                            .put("tryDelayMs", 250)
+                            .put("interleave", 2)
+                    )
+            )
+        }
+        outbound.put("streamSettings", stream)
         return outbound
     }
 
     private fun buildStreamSettings(
         profile: VpnProfile,
         sni: String,
-        hostHeader: String
+        hostHeader: String,
+        pinnedCertSha256: String?
     ): JSONObject {
         if (profile.protocol == VpnProtocol.Hysteria2) {
+            val tlsSettings = JSONObject()
+                .put("alpn", JSONArray().put("h3"))
+            if (sni.isNotBlank()) {
+                tlsSettings.put("serverName", sni)
+            }
+            if (!pinnedCertSha256.isNullOrBlank()) {
+                tlsSettings.put("pinnedPeerCertSha256", pinnedCertSha256)
+            }
+
             val hyStream = JSONObject()
                 .put("network", "hysteria")
                 .put("security", "tls")
@@ -307,13 +430,7 @@ object XrayConfigBuilder {
                         .put("version", 2)
                         .put("auth", profile.password)
                 )
-                .put(
-                    "tlsSettings",
-                    JSONObject()
-                        .put("serverName", sni)
-                        .put("allowInsecure", profile.allowInsecure)
-                        .put("alpn", JSONArray().put("h3"))
-                )
+                .put("tlsSettings", tlsSettings)
 
             if (profile.obfsPassword.isNotBlank() && !profile.obfsType.equals("none", ignoreCase = true)) {
                 val mask = JSONObject()
@@ -343,9 +460,15 @@ object XrayConfigBuilder {
             .put("security", security)
 
         if (profile.tls == TlsMode.TLS) {
+            // Note: Xray-core v26.12.22 removed "allowInsecure"; never emit "allowInsecure: true".
+            // Self-signed / mismatched-SNI certs are handled via pinnedPeerCertSha256.
             val tlsObj = JSONObject()
-                .put("serverName", sni)
-                .put("allowInsecure", profile.allowInsecure)
+            if (sni.isNotBlank()) {
+                tlsObj.put("serverName", sni)
+            }
+            if (!pinnedCertSha256.isNullOrBlank()) {
+                tlsObj.put("pinnedPeerCertSha256", pinnedCertSha256)
+            }
 
             val fp = profile.fingerprint.trim()
             if (fp.isNotEmpty() && !fp.equals("none", ignoreCase = true)) {
@@ -398,10 +521,11 @@ object XrayConfigBuilder {
                 stream.put("wsSettings", wsObj)
             }
             TransportProtocol.gRPC -> {
-                stream.put(
-                    "grpcSettings",
-                    JSONObject().put("serviceName", profile.serviceName)
-                )
+                val grpcObj = JSONObject().put("serviceName", profile.serviceName)
+                if (hostHeader.isNotBlank()) {
+                    grpcObj.put("authority", hostHeader)
+                }
+                stream.put("grpcSettings", grpcObj)
             }
             TransportProtocol.HTTPUpgrade -> {
                 val huObj = JSONObject()
@@ -467,6 +591,7 @@ object XrayConfigBuilder {
     ): JSONObject {
         val rules = JSONArray()
 
+        // 1. Local dokodemo-door bridge for plain-HTTP VLESS/Trojan MUST exit directly
         if (usePlainLoopbackBridge) {
             rules.put(
                 JSONObject()
@@ -476,15 +601,24 @@ object XrayConfigBuilder {
             )
         }
 
+        // 2. Intercept ALL port-53 DNS traffic from TUN & SOCKS into Xray's dns-out
         if (includeTunInbound) {
             rules.put(
                 JSONObject()
                     .put("type", "field")
-                    .put("inboundTag", JSONArray().put("tun"))
+                    .put("inboundTag", JSONArray().put("tun").put("socks"))
                     .put("port", "53")
                     .put("outboundTag", "dns-out")
             )
         }
+
+        // 3. Force Xray's internal dns-module upstream queries through the encrypted "proxy" tunnel
+        rules.put(
+            JSONObject()
+                .put("type", "field")
+                .put("inboundTag", JSONArray().put(DNS_MODULE_TAG))
+                .put("outboundTag", "proxy")
+        )
 
         if (settings.bypassLanAndPrivate) {
             rules.put(
@@ -518,8 +652,6 @@ object XrayConfigBuilder {
             )
         }
 
-        // Use "AsIs" so sniffed domains are sent directly through the encrypted proxy tunnel
-        // without blocking on local ISP DNS (essential for zero-rated SNI / firewall networks).
         return JSONObject()
             .put("domainStrategy", "AsIs")
             .put("rules", rules)

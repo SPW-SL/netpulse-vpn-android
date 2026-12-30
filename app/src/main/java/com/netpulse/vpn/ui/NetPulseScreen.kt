@@ -93,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netpulse.vpn.R
 import com.netpulse.vpn.core.model.ConnectionState
+import com.netpulse.vpn.core.model.PhysicalNetworkType
 import com.netpulse.vpn.core.model.SpeedSample
 import com.netpulse.vpn.core.model.SplitTunnelMode
 import com.netpulse.vpn.core.model.TlsMode
@@ -136,6 +137,7 @@ fun NetPulseScreen(
     val speedHistory by viewModel.speedHistory.collectAsState()
     val publicIp by viewModel.publicIpLabel.collectAsState()
     val pendingNpv by viewModel.pendingPasswordNpv.collectAsState()
+    val lastError by viewModel.lastErrorMessage.collectAsState()
 
     val settings = appState.settings
     var currentTab by remember { mutableIntStateOf(0) }
@@ -146,6 +148,16 @@ fun NetPulseScreen(
     var lockingProfile by remember { mutableStateOf<VpnProfile?>(null) }
     var qrContentToDisplay by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showSubDialog by remember { mutableStateOf(false) }
+    var showManualPasteDialog by remember { mutableStateOf(false) }
+
+    val handleSmartPaste: () -> Unit = {
+        val clip = pasteFromClipboard(context)
+        if (!clip.isNullOrBlank()) {
+            viewModel.importRawText(clip, "Clipboard")
+        } else {
+            showManualPasteDialog = true
+        }
+    }
 
     LaunchedEffect(connState) {
         while (connState == ConnectionState.CONNECTED) {
@@ -224,9 +236,7 @@ fun NetPulseScreen(
                     onSmartFastest = {
                         viewModel.pingAllAndSort { onRequestStartVpn() }
                     },
-                    onPasteClipboard = {
-                        pasteFromClipboard(context)?.let { viewModel.importRawText(it, "Clipboard") }
-                    }
+                    onPasteClipboard = handleSmartPaste
                 )
 
                 1 -> ServersPage(
@@ -246,9 +256,7 @@ fun NetPulseScreen(
                             qrContentToDisplay = profile.name to ShareLinkParser.toShareUri(profile)
                         }
                     },
-                    onPasteClipboard = {
-                        pasteFromClipboard(context)?.let { viewModel.importRawText(it, "Clipboard") }
-                    },
+                    onPasteClipboard = handleSmartPaste,
                     onPickNpvFile = onPickNpvFile,
                     onPickQrImage = onPickQrImage,
                     onOpenSubDialog = { showSubDialog = true }
@@ -261,6 +269,53 @@ fun NetPulseScreen(
                 4 -> SettingsAndLogsPage(viewModel = viewModel)
             }
         }
+    }
+
+    // Visible Connection Error Alert Dialog
+    lastError?.let { errText ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissError() },
+            containerColor = BgCard,
+            title = { Text("Connection Error", fontWeight = FontWeight.Bold, color = AccentRed) },
+            text = { Text(errText, fontSize = 13.sp, color = TextPrimary) },
+            confirmButton = {
+                Button(onClick = { viewModel.dismissError() }) { Text("OK") }
+            }
+        )
+    }
+
+    // Manual Link Paste Dialog (Fallback when clipboard is empty or restricted by OEM privacy)
+    if (showManualPasteDialog) {
+        var manualLink by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showManualPasteDialog = false },
+            containerColor = BgCard,
+            title = { Text("Import VPN Link / .npv", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Paste any vless://, vmess://, trojan://, ss://, hy2://, Base64 subscription, or npv:// locked config:",
+                        fontSize = 12.5.sp,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = manualLink,
+                        onValueChange = { manualLink = it },
+                        placeholder = { Text("vless://... or npv://...") },
+                        modifier = Modifier.fillMaxWidth().height(110.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.importRawText(manualLink, "Manual Paste")
+                    showManualPasteDialog = false
+                }) { Text("Import") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManualPasteDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     // Password Unlock Dialog for Protected .npv Locked Config
@@ -675,8 +730,9 @@ private fun DashboardPage(
 
         // QUICK AUTOMATION TOGGLES
         CyberCard {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("QUICK AUTOMATION", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AccentCyan)
+                NetworkAutoSwitchSection(viewModel = viewModel)
                 CompactSwitchRow("Auto-Turn On When Phone Starts", settings.autoConnectOnBoot) { v ->
                     viewModel.updateSettings { it.copy(autoConnectOnBoot = v) }
                 }
@@ -856,6 +912,20 @@ private fun ServersPage(
                                 Text("${profile.transportSummary} • ${profile.displayEndpoint}", fontSize = 11.5.sp, color = TextSecondary)
                                 if (profile.bugHostOverride.isNotBlank()) {
                                     Text("SNI Bug Host: ${profile.bugHostOverride}", fontSize = 11.sp, color = AccentSky)
+                                }
+                                if (settings.enableNetworkAutoSwitch) {
+                                    val tags = buildList {
+                                        if (profile.id == settings.wifiProfileId) add("📶 Wi-Fi Link")
+                                        if (profile.id == settings.mobileDataProfileId) add("📱 Mobile Data Link")
+                                    }
+                                    if (tags.isNotEmpty()) {
+                                        Text(
+                                            text = tags.joinToString("  •  "),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = AccentGreen
+                                        )
+                                    }
                                 }
                             }
                             Text(
@@ -1207,6 +1277,13 @@ private fun SettingsAndLogsPage(viewModel: MainViewModel) {
     ) {
         CyberCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("WI-FI ↔ MOBILE DATA V2RAY AUTO-SWITCH", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AccentCyan)
+                NetworkAutoSwitchSection(viewModel = viewModel)
+            }
+        }
+
+        CyberCard {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("BOOT, HOTSPOT TETHERING & SECURITY", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AccentCyan)
                 CompactSwitchRow("Auto-Connect VPN on Phone Boot", s.autoConnectOnBoot) { v ->
                     viewModel.updateSettings { it.copy(autoConnectOnBoot = v) }
@@ -1464,6 +1541,160 @@ private fun StatMiniTile(
         Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = accent)
         Spacer(Modifier.height(3.dp))
         Text(value, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun NetworkAutoSwitchSection(viewModel: MainViewModel) {
+    val appState by viewModel.appState.collectAsState()
+    val physicalNetwork by viewModel.physicalNetwork.collectAsState()
+    val settings = appState.settings
+    val profiles = appState.profiles
+
+    val netBadgeText = when (physicalNetwork) {
+        PhysicalNetworkType.WIFI -> "📶 Wi-Fi Active"
+        PhysicalNetworkType.MOBILE_DATA -> "📱 Mobile Data Active"
+        PhysicalNetworkType.OTHER -> "Offline"
+    }
+    val netBadgeColor = when (physicalNetwork) {
+        PhysicalNetworkType.WIFI -> AccentGreen
+        PhysicalNetworkType.MOBILE_DATA -> AccentSky
+        PhysicalNetworkType.OTHER -> TextMuted
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Auto-Switch Link (Wi-Fi ↔ Mobile Data)",
+                    fontSize = 13.sp,
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "Current Radio: $netBadgeText",
+                    fontSize = 11.sp,
+                    color = netBadgeColor,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Switch(
+                checked = settings.enableNetworkAutoSwitch,
+                onCheckedChange = { viewModel.setNetworkAutoSwitch(it) }
+            )
+        }
+
+        if (settings.enableNetworkAutoSwitch) {
+            if (profiles.isEmpty()) {
+                Text(
+                    text = "Import your Wi-Fi and Mobile Data V2Ray links first to assign them here.",
+                    fontSize = 11.5.sp,
+                    color = AccentAmber
+                )
+            } else {
+                val wifiSelected = profiles.firstOrNull { it.id == settings.wifiProfileId } ?: profiles.first()
+                val dataSelected = profiles.firstOrNull { it.id == settings.mobileDataProfileId }
+                    ?: profiles.firstOrNull { it.id != wifiSelected.id }
+                    ?: profiles.first()
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BgMain)
+                        .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AutoLinkDropdownRow(
+                        title = "📶 Wi-Fi V2Ray Link",
+                        isActiveNow = physicalNetwork == PhysicalNetworkType.WIFI,
+                        selectedProfile = wifiSelected,
+                        profiles = profiles,
+                        onSelect = { viewModel.setWifiAutoProfile(it) }
+                    )
+                    AutoLinkDropdownRow(
+                        title = "📱 Mobile Data V2Ray Link",
+                        isActiveNow = physicalNetwork == PhysicalNetworkType.MOBILE_DATA,
+                        selectedProfile = dataSelected,
+                        profiles = profiles,
+                        onSelect = { viewModel.setMobileDataAutoProfile(it) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoLinkDropdownRow(
+    title: String,
+    isActiveNow: Boolean,
+    selectedProfile: VpnProfile,
+    profiles: List<VpnProfile>,
+    onSelect: (VpnProfile) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+            if (isActiveNow) {
+                Text(
+                    text = "ACTIVE",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AccentGreen
+                )
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(BgInput)
+                    .border(1.dp, if (isActiveNow) AccentCyan else BorderSubtle, RoundedCornerShape(8.dp))
+                    .clickable { expanded = true }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${selectedProfile.name} (${selectedProfile.protocol.name})",
+                    fontSize = 12.5.sp,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("▾", fontSize = 13.sp, color = AccentCyan, fontWeight = FontWeight.Bold)
+            }
+
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                profiles.forEach { p ->
+                    DropdownMenuItem(
+                        text = { Text("${p.name} (${p.transportSummary})") },
+                        onClick = {
+                            onSelect(p)
+                            expanded = false
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 

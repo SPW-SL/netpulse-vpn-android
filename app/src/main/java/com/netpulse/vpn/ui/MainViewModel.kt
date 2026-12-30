@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.netpulse.vpn.core.model.AppSettings
 import com.netpulse.vpn.core.model.ConnectionState
 import com.netpulse.vpn.core.model.DailyUsageEntry
+import com.netpulse.vpn.core.model.PhysicalNetworkType
 import com.netpulse.vpn.core.model.SplitTunnelMode
 import com.netpulse.vpn.core.model.SubscriptionSource
 import com.netpulse.vpn.core.model.VpnProfile
@@ -24,6 +25,7 @@ import com.netpulse.vpn.core.tools.BugHostScanResult
 import com.netpulse.vpn.core.tools.NetModTools
 import com.netpulse.vpn.core.tools.PayloadRequest
 import com.netpulse.vpn.service.NetPulseVpnService
+import com.netpulse.vpn.service.NetworkAutoSwitchManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,11 +72,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val usageSnapshot = TunnelRuntimeBus.usageSnapshot
     val speedHistory = TunnelRuntimeBus.speedHistory
     val logs = TunnelRuntimeBus.logs
+    val lastErrorMessage = TunnelRuntimeBus.lastErrorMessage
+    val physicalNetwork = TunnelRuntimeBus.physicalNetwork
 
     init {
+        NetworkAutoSwitchManager.startWatching(application.applicationContext)
+        NetworkAutoSwitchManager.refreshPhysicalNetwork(application.applicationContext)
+        _appState.value = storage.loadState()
         val snap = storage.getCurrentSnapshot(_appState.value.settings)
         TunnelRuntimeBus.pushTelemetry(snap, speedHistory.value)
         refreshPublicIp()
+
+        viewModelScope.launch {
+            TunnelRuntimeBus.stateVersion.collect { version ->
+                if (version > 0L) {
+                    _appState.value = storage.loadState()
+                }
+            }
+        }
+    }
+
+    fun dismissError() {
+        TunnelRuntimeBus.clearError()
     }
 
     fun consumeToast() {
@@ -83,6 +102,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun emitToast(msg: String) {
         _toastMessage.value = msg
+    }
+
+    private fun isTunnelActiveOrConnecting(): Boolean {
+        val st = TunnelRuntimeBus.connectionState.value
+        return st == ConnectionState.CONNECTED ||
+            st == ConnectionState.CONNECTING ||
+            st == ConnectionState.RECONNECTING
     }
 
     fun getDeviceHardwareId(): String {
@@ -108,7 +134,92 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectProfile(profile: VpnProfile) {
+        val changed = _appState.value.settings.selectedProfileId != profile.id
         updateSettings { it.copy(selectedProfileId = profile.id) }
+        if (changed && isTunnelActiveOrConnecting()) {
+            NetPulseVpnService.startTunnel(getApplication())
+        }
+    }
+
+    fun setNetworkAutoSwitch(enabled: Boolean) {
+        val cur = _appState.value
+        val profiles = cur.profiles
+        val fallbackId = cur.settings.selectedProfileId
+            ?.takeIf { id -> profiles.any { it.id == id } }
+            ?: profiles.firstOrNull()?.id
+
+        val resolvedWifiId = cur.settings.wifiProfileId
+            ?.takeIf { id -> profiles.any { it.id == id } }
+            ?: fallbackId
+        val resolvedDataId = cur.settings.mobileDataProfileId
+            ?.takeIf { id -> profiles.any { it.id == id } }
+            ?: profiles.firstOrNull { it.id != resolvedWifiId }?.id
+            ?: resolvedWifiId
+
+        var nextSettings = cur.settings.copy(
+            enableNetworkAutoSwitch = enabled,
+            wifiProfileId = resolvedWifiId,
+            mobileDataProfileId = resolvedDataId
+        )
+
+        var switchedTarget: VpnProfile? = null
+        if (enabled) {
+            val activeTransport = NetworkAutoSwitchManager.refreshPhysicalNetwork(getApplication())
+            val target = nextSettings.resolveAutoSwitchProfile(activeTransport, profiles)
+            if (target != null) {
+                nextSettings = nextSettings.copy(selectedProfileId = target.id)
+                if (cur.settings.selectedProfileId != target.id) {
+                    switchedTarget = target
+                    TunnelRuntimeBus.appendLog(
+                        "[INFO] Auto-Switch enabled (${activeTransport.label}) — selected '${target.name}'."
+                    )
+                }
+            }
+        }
+
+        val updated = cur.copy(settings = nextSettings)
+        _appState.value = updated
+        storage.saveState(updated)
+
+        if (switchedTarget != null && isTunnelActiveOrConnecting()) {
+            NetPulseVpnService.startTunnel(getApplication())
+        }
+    }
+
+    fun setWifiAutoProfile(profile: VpnProfile) {
+        val cur = _appState.value
+        val activeTransport = NetworkAutoSwitchManager.refreshPhysicalNetwork(getApplication())
+        val shouldApplyNow = cur.settings.enableNetworkAutoSwitch && activeTransport == PhysicalNetworkType.WIFI
+        val prevSelected = cur.settings.selectedProfileId
+
+        updateSettings { s ->
+            s.copy(
+                wifiProfileId = profile.id,
+                selectedProfileId = if (shouldApplyNow) profile.id else s.selectedProfileId
+            )
+        }
+        if (shouldApplyNow && prevSelected != profile.id && isTunnelActiveOrConnecting()) {
+            TunnelRuntimeBus.appendLog("[INFO] Wi-Fi V2Ray link updated — switching tunnel to '${profile.name}'.")
+            NetPulseVpnService.startTunnel(getApplication())
+        }
+    }
+
+    fun setMobileDataAutoProfile(profile: VpnProfile) {
+        val cur = _appState.value
+        val activeTransport = NetworkAutoSwitchManager.refreshPhysicalNetwork(getApplication())
+        val shouldApplyNow = cur.settings.enableNetworkAutoSwitch && activeTransport == PhysicalNetworkType.MOBILE_DATA
+        val prevSelected = cur.settings.selectedProfileId
+
+        updateSettings { s ->
+            s.copy(
+                mobileDataProfileId = profile.id,
+                selectedProfileId = if (shouldApplyNow) profile.id else s.selectedProfileId
+            )
+        }
+        if (shouldApplyNow && prevSelected != profile.id && isTunnelActiveOrConnecting()) {
+            TunnelRuntimeBus.appendLog("[INFO] Mobile Data V2Ray link updated — switching tunnel to '${profile.name}'.")
+            NetPulseVpnService.startTunnel(getApplication())
+        }
     }
 
     fun saveOrUpdateProfile(profile: VpnProfile) {
@@ -131,14 +242,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteProfile(profile: VpnProfile) {
         val list = _appState.value.profiles.filterNot { it.id == profile.id }
-        val newSel = if (_appState.value.settings.selectedProfileId == profile.id) {
+        val curSettings = _appState.value.settings
+        val newSel = if (curSettings.selectedProfileId == profile.id) {
             list.firstOrNull()?.id
         } else {
-            _appState.value.settings.selectedProfileId
+            curSettings.selectedProfileId
+        }
+        val newWifi = if (curSettings.wifiProfileId == profile.id) {
+            list.firstOrNull()?.id
+        } else {
+            curSettings.wifiProfileId
+        }
+        val newData = if (curSettings.mobileDataProfileId == profile.id) {
+            list.firstOrNull { it.id != newWifi }?.id ?: list.firstOrNull()?.id
+        } else {
+            curSettings.mobileDataProfileId
         }
         val next = _appState.value.copy(
             profiles = list,
-            settings = _appState.value.settings.copy(selectedProfileId = newSel)
+            settings = curSettings.copy(
+                selectedProfileId = newSel,
+                wifiProfileId = newWifi,
+                mobileDataProfileId = newData
+            )
         )
         _appState.value = next
         storage.saveState(next)
@@ -172,9 +298,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val merged = _appState.value.profiles + parsed
+        val baseSettings = _appState.value.settings.copy(selectedProfileId = parsed.first().id)
         val next = _appState.value.copy(
             profiles = merged,
-            settings = _appState.value.settings.copy(selectedProfileId = parsed.first().id)
+            settings = ensureAutoSwitchIds(baseSettings, merged)
         )
         _appState.value = next
         storage.saveState(next)
@@ -196,9 +323,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val profile = LockedConfigCrypto.importLockedConfig(raw, password, getDeviceHardwareId())
             _pendingPasswordNpv.value = null
             val merged = _appState.value.profiles + profile
+            val baseSettings = _appState.value.settings.copy(selectedProfileId = profile.id)
             val next = _appState.value.copy(
                 profiles = merged,
-                settings = _appState.value.settings.copy(selectedProfileId = profile.id)
+                settings = ensureAutoSwitchIds(baseSettings, merged)
             )
             _appState.value = next
             storage.saveState(next)
@@ -207,6 +335,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.onFailure { e ->
             emitToast(e.message ?: "Failed to unlock .npv config.")
         }
+    }
+
+    private fun ensureAutoSwitchIds(settings: AppSettings, profiles: List<VpnProfile>): AppSettings {
+        if (profiles.isEmpty()) return settings
+        val wifiId = settings.wifiProfileId?.takeIf { id -> profiles.any { it.id == id } }
+            ?: profiles.first().id
+        val dataId = settings.mobileDataProfileId?.takeIf { id -> profiles.any { it.id == id } }
+            ?: profiles.firstOrNull { it.id != wifiId }?.id
+            ?: wifiId
+        return settings.copy(wifiProfileId = wifiId, mobileDataProfileId = dataId)
     }
 
     fun exportLockedNpv(
@@ -320,10 +458,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             storage.saveState(next)
 
             if (onFastestReady != null) {
-                if (fastest != null) {
-                    onFastestReady(fastest)
+                val target = fastest ?: getSelectedProfile()
+                if (target != null) {
+                    onFastestReady(target)
                 } else {
-                    emitToast("All servers timed out.")
+                    emitToast("No server available to connect.")
                 }
             } else {
                 emitToast("Latency check complete.")

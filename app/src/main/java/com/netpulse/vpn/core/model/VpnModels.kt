@@ -96,7 +96,7 @@ data class VpnProfile(
     @SerializedName("AllowInsecure")
     val allowInsecure: Boolean = false,
     @SerializedName("Fingerprint")
-    val fingerprint: String = "chrome",
+    val fingerprint: String = "edge",
     @SerializedName("Alpn")
     val alpn: String = "",
     @SerializedName("RealityPublicKey")
@@ -150,8 +150,8 @@ data class VpnProfile(
         val addrIsIp = addr.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || addr.contains(':')
         return when {
             bugHostOverride.isNotBlank() -> bugHostOverride.trim()
-            !globalBugHost.isNullOrBlank() -> globalBugHost.trim()
             sni.isNotBlank() -> sni.trim()
+            !globalBugHost.isNullOrBlank() -> globalBugHost.trim()
             hostHeader.isNotBlank() -> hostHeader.trim()
             !addrIsIp -> addr
             else -> ""
@@ -190,7 +190,7 @@ data class VpnProfile(
         tls = tls ?: TlsMode.TLS,
         sni = sni ?: "",
         bugHostOverride = bugHostOverride ?: "",
-        fingerprint = (fingerprint ?: "").ifBlank { "chrome" },
+        fingerprint = (fingerprint ?: "").ifBlank { "edge" },
         alpn = alpn ?: "",
         realityPublicKey = realityPublicKey ?: "",
         realityShortId = realityShortId ?: "",

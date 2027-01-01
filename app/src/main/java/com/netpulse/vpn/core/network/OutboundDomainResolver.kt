@@ -18,6 +18,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import kotlin.random.Random
 
 data class PreConnectResolution(
@@ -108,52 +109,122 @@ object OutboundDomainResolver {
         physicalNet: Network?,
         domain: String
     ): List<String> {
+        val hasIpv4Stack = hasNonVpnIpv4Interface()
+
         // 1. Try resolving explicitly on the active non-VPN physical Network (bypasses any stale TUN)
         if (physicalNet != null) {
             val netIps = runCatching {
-                sortAddressesIpv4First(physicalNet.getAllByName(domain).toList())
+                sortAddressesIpv4First(physicalNet.getAllByName(domain).toList(), hasIpv4Stack)
             }.getOrNull()
             if (!netIps.isNullOrEmpty()) return netIps
         }
 
         // 2. Try Android OS default resolver (works when Private DNS is reachable or off)
         val sysIps = runCatching {
-            sortAddressesIpv4First(InetAddress.getAllByName(domain).toList())
+            sortAddressesIpv4First(InetAddress.getAllByName(domain).toList(), hasIpv4Stack)
         }.getOrNull()
         if (!sysIps.isNullOrEmpty()) return sysIps
 
         // 3. Fallback for Zero-Rated SIMs with Phone Private DNS ON (where port 853 DoT is blocked
-        //    before VPN connects, but carrier/router UDP port-53 DNS in LinkProperties works!)
+        //    before VPN connects, but carrier/router UDP port-53 DNS in LinkProperties works —
+        //    supporting BOTH IPv4 and IPv6 carrier DNS servers on 4G/5G APNs!)
         val cm = context.applicationContext
             .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val carrierDnsIps = buildList {
             if (cm != null && physicalNet != null) {
                 runCatching {
                     cm.getLinkProperties(physicalNet)?.dnsServers?.forEach { addr ->
-                        addr.hostAddress?.takeIf { it.isNotBlank() && !it.contains(':') }?.let { add(it) }
+                        if (!addr.isLinkLocalAddress) {
+                            addr.hostAddress?.substringBefore('%')
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { add(it) }
+                        }
                     }
                 }
             }
-            add("1.1.1.1")
-            add("8.8.8.8")
+            if (hasIpv4Stack) {
+                add("1.1.1.1")
+                add("8.8.8.8")
+            }
         }.distinct()
 
         for (dnsIp in carrierDnsIps) {
-            val udpResults = queryUdpDnsARecords(physicalNet, dnsIp, domain, timeoutMs = 2200)
-            if (udpResults.isNotEmpty()) {
-                return udpResults
+            if (!hasIpv4Stack && dnsIp.contains(':')) {
+                val v6First = queryUdpDnsRecords(physicalNet, dnsIp, domain, qType = 28, timeoutMs = 2200)
+                if (v6First.isNotEmpty()) {
+                    val addrs = v6First.mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }
+                    return sortAddressesIpv4First(addrs, hasSystemIpv4 = false).ifEmpty { v6First }
+                }
+            }
+            val aResults = queryUdpDnsRecords(physicalNet, dnsIp, domain, qType = 1, timeoutMs = 2200)
+            if (aResults.isNotEmpty()) {
+                return aResults
+            }
+            if (dnsIp.contains(':')) {
+                val aaaaResults = queryUdpDnsRecords(physicalNet, dnsIp, domain, qType = 28, timeoutMs = 2200)
+                if (aaaaResults.isNotEmpty()) {
+                    val addrs = aaaaResults.mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }
+                    return sortAddressesIpv4First(addrs, hasIpv4Stack).ifEmpty { aaaaResults }
+                }
             }
         }
 
         return emptyList()
     }
 
-    private fun sortAddressesIpv4First(addrs: List<InetAddress>): List<String> {
-        val v4 = addrs.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }
-        val v6 = addrs.filterIsInstance<Inet6Address>()
+    internal fun sortAddressesIpv4First(
+        addrs: List<InetAddress>,
+        hasSystemIpv4: Boolean = true
+    ): List<String> {
+        val v4 = addrs.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }.toMutableList()
+        val v6Raw = addrs.filterIsInstance<Inet6Address>()
             .filterNot { it.isLinkLocalAddress }
-            .mapNotNull { it.hostAddress?.substringBefore('%') }
-        return (v4 + v6).distinct()
+
+        // On IPv6-only mobile carriers with DNS64/464XLAT (e.g. Dialog 5G Sri Lanka),
+        // getAllByName() can return only synthesized NAT64 64:ff9b::/96 addresses while clatd
+        // (v4-rmnet_dataX) supports IPv4 sockets natively. Extract the embedded IPv4!
+        val extractedNat64V4 = mutableListOf<String>()
+        for (inet6 in v6Raw) {
+            val raw = inet6.address
+            if (raw.size == 16 &&
+                raw[0] == 0x00.toByte() && raw[1] == 0x64.toByte() &&
+                raw[2] == 0xFF.toByte() && raw[3] == 0x9B.toByte()
+            ) {
+                val extractedV4 = "${raw[12].toInt() and 0xFF}.${raw[13].toInt() and 0xFF}." +
+                    "${raw[14].toInt() and 0xFF}.${raw[15].toInt() and 0xFF}"
+                if (extractedV4 !in v4 && extractedV4 !in extractedNat64V4) {
+                    extractedNat64V4.add(extractedV4)
+                }
+            }
+        }
+
+        val v6 = v6Raw.mapNotNull { it.hostAddress?.substringBefore('%') }
+        return if (hasSystemIpv4) {
+            (v4 + extractedNat64V4 + v6).distinct()
+        } else {
+            // Pure IPv6 interface without 464XLAT clatd: dial native IPv6/NAT64 first to avoid ENETUNREACH
+            (v6 + v4 + extractedNat64V4).distinct()
+        }
+    }
+
+    private fun hasNonVpnIpv4Interface(): Boolean {
+        return runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching true
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement() ?: continue
+                val name = nif.name?.lowercase().orEmpty()
+                if (!nif.isUp || nif.isLoopback) continue
+                if (name.startsWith("tun") || name.startsWith("xray") || name.startsWith("ppp")) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val a = addrs.nextElement()
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
+                        return@runCatching true
+                    }
+                }
+            }
+            false
+        }.getOrDefault(true)
     }
 
     private fun findBestPhysicalNetwork(context: Context): Network? {
@@ -198,18 +269,19 @@ object OutboundDomainResolver {
     }
 
     /**
-     * Minimal RFC-1035 IPv4 A-record UDP resolver bound directly to the physical network socket.
+     * Minimal RFC-1035 A / AAAA UDP resolver bound directly to the physical network socket.
      * Bypasses broken Android Private DNS (port 853 DoT) when connecting from zero-rated packages.
      */
-    internal fun queryUdpDnsARecords(
+    internal fun queryUdpDnsRecords(
         physicalNet: Network?,
         dnsServerIp: String,
         domain: String,
+        qType: Int = 1,
         timeoutMs: Int = 2200
     ): List<String> {
         return runCatching {
             val txId = Random.nextInt(1, 0xFFFF)
-            val queryBytes = buildDnsAQueryPacket(txId, domain)
+            val queryBytes = buildDnsAQueryPacket(txId, domain, qType)
             DatagramSocket().use { socket ->
                 socket.soTimeout = timeoutMs
                 runCatching { physicalNet?.bindSocket(socket) }
@@ -224,7 +296,7 @@ object OutboundDomainResolver {
         }.getOrDefault(emptyList())
     }
 
-    internal fun buildDnsAQueryPacket(txId: Int, domain: String): ByteArray {
+    internal fun buildDnsAQueryPacket(txId: Int, domain: String, qType: Int = 1): ByteArray {
         val baos = ByteArrayOutputStream(128)
         val dos = DataOutputStream(baos)
         dos.writeShort(txId and 0xFFFF)
@@ -240,7 +312,7 @@ object OutboundDomainResolver {
             dos.write(bytes)
         }
         dos.writeByte(0)       // End of QNAME
-        dos.writeShort(1)      // QTYPE = A (1)
+        dos.writeShort(qType)  // QTYPE = A (1) or AAAA (28)
         dos.writeShort(1)      // QCLASS = IN (1)
         dos.flush()
         return baos.toByteArray()
@@ -274,6 +346,12 @@ object OutboundDomainResolver {
                 val ip = "${buf[offset].toInt() and 0xFF}.${buf[offset + 1].toInt() and 0xFF}." +
                     "${buf[offset + 2].toInt() and 0xFF}.${buf[offset + 3].toInt() and 0xFF}"
                 ips.add(ip)
+            } else if (rType == 28 && rdLength == 16) {
+                val rawV6 = buf.copyOfRange(offset, offset + 16)
+                runCatching { InetAddress.getByAddress(rawV6).hostAddress?.substringBefore('%') }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { ips.add(it) }
             }
             offset += rdLength
         }

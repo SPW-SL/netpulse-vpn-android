@@ -155,11 +155,12 @@ object XrayConfigBuilder {
                 )
             )
 
-        val targetHost = if (usePlainLoopbackBridge) "127.0.0.1" else realServerHost
+        // Dial the pre-resolved IP directly in settings.address (for both IPv4 and 5G DNS64 IPv6!),
+        // keeping SNI and WS Host intact — completely eliminating Xray internal DNS / Go /etc/resolv.conf
+        // failures on Android (the exact same direct-IP mechanism used by plain-bridge-in).
+        val directResolvedTarget = preResolvedIps.firstOrNull() ?: realServerHost
+        val targetHost = if (usePlainLoopbackBridge) "127.0.0.1" else directResolvedTarget
         val targetPort = if (usePlainLoopbackBridge) bridgePort else profile.serverPort
-        val useResolvedIpSockopt = !usePlainLoopbackBridge &&
-            !OutboundDomainResolver.isPureIpAddress(targetHost) &&
-            preResolvedIps.isNotEmpty()
 
         val dnsOutbound = JSONObject()
             .put("tag", "dns-out")
@@ -173,7 +174,6 @@ object XrayConfigBuilder {
                     globalBugHost = globalBug,
                     connectHost = targetHost,
                     connectPort = targetPort,
-                    useResolvedIpSockopt = useResolvedIpSockopt,
                     pinnedCertSha256 = pinnedCertSha256
                 )
             )
@@ -218,8 +218,6 @@ object XrayConfigBuilder {
         hosts.put("dns.sb", JSONArray().put("185.222.222.222").put("45.11.45.11"))
         hosts.put("googleapis.cn", "googleapis.com")
 
-        // Pre-populate the V2Ray server domain's resolved IP(s) so Xray never relies on
-        // Android's nonexistent /etc/resolv.conf (127.0.0.1:53).
         if (realServerHost.isNotBlank() &&
             !OutboundDomainResolver.isPureIpAddress(realServerHost) &&
             preResolvedIps.isNotEmpty()
@@ -233,8 +231,6 @@ object XrayConfigBuilder {
         val dns2 = settings.secondaryDns.trim().ifBlank { "8.8.8.8" }
         val dnsServers = JSONArray()
 
-        // Prefer DoH + TCP DNS routed through "proxy" so DNS succeeds reliably over WebSocket/TLS
-        // tunnels even on V2Ray servers or Cloudflare Workers where UDP/XUDP is disabled.
         dnsServers.put("https://1.1.1.1/dns-query")
         if (!dns1.contains("://")) {
             dnsServers.put("tcp://$dns1")
@@ -252,7 +248,7 @@ object XrayConfigBuilder {
 
         return JSONObject()
             .put("tag", DNS_MODULE_TAG)
-            .put("queryStrategy", "UseIPv4")
+            .put("queryStrategy", "UseIP")
             .put("hosts", hosts)
             .put("servers", dnsServers)
     }
@@ -296,6 +292,26 @@ object XrayConfigBuilder {
         return if (clean.equals("xtls-rprx-vision", ignoreCase = true)) "xtls-rprx-vision" else ""
     }
 
+    /**
+     * In Xray 26.12.22 (Go 1.27), both "chrome" (1,918 bytes, SNI at byte 1,848 in TCP Packet #2!)
+     * and omitted/"none" Go default TLS (2,014 bytes) include the 1,216-byte X25519MLKEM768
+     * post-quantum key share, fragmenting ClientHello across 2 cellular TCP packets and causing
+     * carrier zero-rated first-packet DPI firewalls (e.g. Dialog/Mobitel Zoom packages) to drop
+     * the handshake. Mapping blank/"none"/"chrome" to "edge" sends a clean 517-byte single-packet
+     * Chromium/Edge TLS 1.3 ClientHello with SNI at byte 127 inside Packet #1 (just like NetMod).
+     */
+    fun normalizeSinglePacketTlsFingerprint(rawFp: String?): String {
+        val clean = rawFp?.trim().orEmpty()
+        return if (clean.isEmpty() ||
+            clean.equals("none", ignoreCase = true) ||
+            clean.equals("chrome", ignoreCase = true)
+        ) {
+            "edge"
+        } else {
+            clean
+        }
+    }
+
     private fun normalizeVmessSecurity(method: String?): String {
         val clean = method?.trim()?.lowercase().orEmpty()
         return if (clean in setOf("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero")) {
@@ -313,7 +329,6 @@ object XrayConfigBuilder {
         globalBugHost: String?,
         connectHost: String,
         connectPort: Int,
-        useResolvedIpSockopt: Boolean,
         pinnedCertSha256: String?
     ): JSONObject {
         val sni = profile.effectiveSni(globalBugHost)
@@ -388,19 +403,6 @@ object XrayConfigBuilder {
         }
 
         val stream = buildStreamSettings(profile, sni, hostHeader, pinnedCertSha256)
-        if (useResolvedIpSockopt) {
-            stream.put(
-                "sockopt",
-                JSONObject()
-                    .put("domainStrategy", "UseIP")
-                    .put(
-                        "happyEyeballs",
-                        JSONObject()
-                            .put("tryDelayMs", 250)
-                            .put("interleave", 2)
-                    )
-            )
-        }
         outbound.put("streamSettings", stream)
         return outbound
     }
@@ -460,8 +462,6 @@ object XrayConfigBuilder {
             .put("security", security)
 
         if (profile.tls == TlsMode.TLS) {
-            // Note: Xray-core v26.12.22 removed "allowInsecure"; never emit "allowInsecure: true".
-            // Self-signed / mismatched-SNI certs are handled via pinnedPeerCertSha256.
             val tlsObj = JSONObject()
             if (sni.isNotBlank()) {
                 tlsObj.put("serverName", sni)
@@ -470,10 +470,7 @@ object XrayConfigBuilder {
                 tlsObj.put("pinnedPeerCertSha256", pinnedCertSha256)
             }
 
-            val fp = profile.fingerprint.trim()
-            if (fp.isNotEmpty() && !fp.equals("none", ignoreCase = true)) {
-                tlsObj.put("fingerprint", fp)
-            }
+            tlsObj.put("fingerprint", normalizeSinglePacketTlsFingerprint(profile.fingerprint))
 
             val cleanAlpn = profile.alpn.trim()
             if (cleanAlpn.isNotEmpty() && !cleanAlpn.equals("none", ignoreCase = true)) {
@@ -488,9 +485,7 @@ object XrayConfigBuilder {
 
             stream.put("tlsSettings", tlsObj)
         } else if (profile.tls == TlsMode.Reality) {
-            val fp = profile.fingerprint.trim().let {
-                if (it.isEmpty() || it.equals("none", ignoreCase = true)) "chrome" else it
-            }
+            val fp = normalizeSinglePacketTlsFingerprint(profile.fingerprint)
             stream.put(
                 "realitySettings",
                 JSONObject()

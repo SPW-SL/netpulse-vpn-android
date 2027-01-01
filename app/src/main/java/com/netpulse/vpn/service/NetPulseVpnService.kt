@@ -190,6 +190,10 @@ class NetPulseVpnService : VpnService() {
                 profile = profile,
                 globalBugHost = globalBug
             )
+            val dialTarget = preConnect.resolvedIps.firstOrNull() ?: profile.effectiveServerAddress(globalBug)
+            TunnelRuntimeBus.appendLog(
+                "[INFO] Endpoint: $dialTarget:${profile.serverPort} | SNI=${profile.effectiveSni(globalBug).ifBlank { "—" }} | Host=${profile.effectiveHostHeader(globalBug).ifBlank { "—" }}"
+            )
 
             val configJson = XrayConfigBuilder.build(
                 profile = profile,

@@ -130,7 +130,7 @@ object ShareLinkParser {
                 serviceName = obj.optString("path", ""),
                 tls = if (tlsStr.equals("tls", ignoreCase = true)) TlsMode.TLS else TlsMode.None,
                 sni = sni,
-                fingerprint = obj.optString("fp", "chrome").ifBlank { "chrome" },
+                fingerprint = obj.optString("fp", "edge").ifBlank { "edge" },
                 alpn = obj.optString("alpn", "")
             )
         }
@@ -240,7 +240,7 @@ object ShareLinkParser {
             hostHeader = q["host"].orEmpty(),
             path = path,
             serviceName = q["servicename"].orEmpty(),
-            fingerprint = q["fp"].orEmpty().ifBlank { "chrome" },
+            fingerprint = q["fp"].orEmpty().ifBlank { "edge" },
             alpn = q["alpn"].orEmpty(),
             realityPublicKey = q["pbk"].orEmpty(),
             realityShortId = q["sid"].orEmpty(),
